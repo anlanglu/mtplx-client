@@ -41,19 +41,25 @@
     Tailscale).
 .PARAMETER NoVerify
     Skip the network verification at the end.
+.PARAMETER Update
+    Re-apply plugins and config using the credentials already stored in
+    ~/.config/opencode/opencode.jsonc — no need to pass -Base or -Key again.
+    If the config file doesn't exist yet, falls through to normal setup.
 .PARAMETER Help
     Show help text and exit.
 .EXAMPLE
     .\mtplx-client-install.ps1 -Base https://<host-tailnet-name>.ts.net -Key mtr_XXXX
 .EXAMPLE
     .\mtplx-client-install.ps1 -Base https://<host-tailnet-name>.ts.net -Key mtr_XXXX -Hostname alice-pc -Fresh
+.EXAMPLE
+    .\mtplx-client-install.ps1 -Update
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory=$true, HelpMessage="Host's Tailscale URL, e.g. https://<host-tailnet-name>.ts.net")]
+    [Parameter(HelpMessage="Host's Tailscale URL, e.g. https://<host-tailnet-name>.ts.net (not needed with -Update)")]
     [string]$Base,
 
-    [Parameter(Mandatory=$true, HelpMessage="Your personal MTPLX API key")]
+    [Parameter(HelpMessage="Your personal MTPLX API key (not needed with -Update)")]
     [string]$Key,
 
     [Parameter(HelpMessage="Friendly Tailscale hostname (default: computer name)")]
@@ -72,7 +78,10 @@ param(
     [switch]$SkipImage,
 
     [Parameter(HelpMessage="Skip network verification at the end")]
-    [switch]$NoVerify
+    [switch]$NoVerify,
+
+    [Parameter(HelpMessage="Re-read base + key from existing config and re-apply plugins + config merge")]
+    [switch]$Update
 )
 
 Set-StrictMode -Version Latest
@@ -101,6 +110,10 @@ function Get-HelpText {
     Write-Output "  -SkipOpencode   Skip OpenCode install."
     Write-Output "  -SkipImage      Do not install the media-generation plugin at all."
     Write-Output "  -NoVerify      Skip network verification."
+    Write-Output "  -Update        Re-read base + key from existing config; re-apply plugins + config merge."
+    Write-Output ""
+    Write-Output "After the first setup, just re-download the installer and run:"
+    Write-Output "  .\mtplx-client-install.ps1 -Update"
 }
 
 # ---------------------------------------------------------------------------
@@ -135,14 +148,10 @@ if ($PSCmdlet.ParameterSetName -eq "") {
             "-SkipOpencode" { $SkipOpencode = $true; break }
             "-SkipImage"    { $SkipImage = $true; break }
             "-NoVerify"     { $NoVerify = $true; break }
+            "-Update"       { $Update = $true; break }
             "-h", "-Help"   { Get-HelpText; exit 0 }
             default         { Err "unknown argument: $($args[$i])"; Get-HelpText; exit 2 }
         }
-    }
-    if (-not $Base -or -not $Key) {
-        Err "both -Base and -Key are required."
-        Get-HelpText
-        exit 2
     }
 }
 
@@ -174,6 +183,46 @@ $PLUGIN_PKG = Join-Path $PLUGIN_DIR "package.json"
 $IMAGE_PLUGIN_DIR = Join-Path $OC_CONFIG_DIR "plugins" "mtplx-image-generation"
 $IMAGE_PLUGIN_INDEX = Join-Path $IMAGE_PLUGIN_DIR "index.js"
 $IMAGE_PLUGIN_PKG = Join-Path $IMAGE_PLUGIN_DIR "package.json"
+
+# ---------------------------------------------------------------------------
+# -Update mode: read base + key from existing config if not provided
+# ---------------------------------------------------------------------------
+if ($Update -and ((-not $Base) -or (-not $Key))) {
+    if (Test-Path $OC_CONFIG_FILE) {
+        Info "reading base + key from existing config ($OC_CONFIG_FILE)..."
+        $jsonc = Get-Content -Raw -Path $OC_CONFIG_FILE
+        foreach ($pid0 in @('mtplx', 'mtplx-27b', 'mtplx-35b', 'mtplx-inkling', 'mtplx-flashnext')) {
+            # Match the provider's whole block (allows one nesting level,
+            # which is all our generated config has) and pull its settings.
+            $re = '"' + $pid0 + '"\s*:\s*\{(?:[^{}]|\{[^{}]*\})*\}'
+            if ($jsonc -match $re) {
+                $chunk = $Matches[0]
+                $b = ''; $k = ''
+                if ($chunk -match '"baseURL"\s*:\s*"([^"]+)"') { $b = $Matches[1] }
+                if ($chunk -match '"apiKey"\s*:\s*"([^"]+)"')  { $k = $Matches[1] }
+                if ($b -and $k) {
+                    # baseURL looks like https://host.ts.net/mtplx-27b/v1 —
+                    # strip the provider suffix to recover the base origin.
+                    $Base = $b -replace '/(mtplx(-[0-9a-z]+)?)(/v1)?$', ''
+                    $Key = $k
+                    Ok "found base=$Base key=$($Key.Substring(0, [Math]::Min(8, $Key.Length)))... in existing config"
+                    break
+                }
+            }
+        }
+        if ((-not $Base) -or (-not $Key)) {
+            Warn "existing config found but could not read base + key - falling through to normal setup"
+        }
+    } else {
+        Warn "no existing config found ($OC_CONFIG_FILE) - falling through to normal setup"
+    }
+}
+
+if ((-not $Base) -or (-not $Key)) {
+    Err "both -Base and -Key are required (or use -Update after a previous setup)."
+    Get-HelpText
+    exit 2
+}
 
 # ---------------------------------------------------------------------------
 # Preflight

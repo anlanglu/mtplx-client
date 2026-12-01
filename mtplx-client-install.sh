@@ -2,7 +2,7 @@
 #
 # mtplx-client-install.sh
 #
-# Version: 2026-11-27-0200
+# Version: 2026-12-01-0100
 #
 # One-shot installer for the MTPLX *client* side of the shared-models setup.
 # Run this on each remote person's Mac. It does everything a remote user needs
@@ -17,6 +17,13 @@
 #   4. Writes ~/.config/opencode/opencode.jsonc so all five MTPLX providers
 #      point at the host's Tailscale URL with your personal API key
 #   5. Logs Tailscale in (prints a URL you click exactly once)
+#   6. Verifies the connection to the host
+#
+# For subsequent updates (plugin fixes, config tweaks) users can re-run with
+# --update and no arguments — the script reads base + key from their existing
+# opencode.jsonc:
+#
+#   ./mtplx-client-install.sh --update
 #
 # Only prompts and streamed completion tokens cross the wire — the session,
 # files and tool output stay on this machine. That is what keeps it usable on a
@@ -44,6 +51,9 @@
 #   --skip-tailscale   / --skip-opencode   re-run a single part without redownloading
 #   --skip-image       do not install the media-generation plugin (image + video)
 #   --no-verify         skip the network verification at the end
+#   --update          re-read base + key from your existing config and re-apply
+#                     plugins + config merge (no key needed).  If the config
+#                     file doesn't exist yet, falls through to normal setup.
 #   -h | --help
 #
 # Every step is idempotent — re-running the script is safe and just repairs
@@ -71,13 +81,13 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-11-27-0200"
+INSTALLER_VERSION="2026-12-01-0100"
 
 # ---------------------------------------------------------------------------
 # Arguments
 # ---------------------------------------------------------------------------
-BASE="" KEY="" HOSTNAME="" FRESH=0 SKIP_TS=0 SKIP_OC=0 SKIP_IMG=0 NO_VERIFY=0
-usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; }
+BASE="" KEY="" HOSTNAME="" FRESH=0 SKIP_TS=0 SKIP_OC=0 SKIP_IMG=0 NO_VERIFY=0 UPDATE=0
+usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -89,6 +99,7 @@ while [ $# -gt 0 ]; do
     --skip-opencode)  SKIP_OC=1; shift ;;
     --skip-image)     SKIP_IMG=1; shift ;;
     --no-verify)     NO_VERIFY=1; shift ;;
+    --update)        UPDATE=1; shift ;;
     -h|--help)       usage; exit 0 ;;
     *) err "unknown argument: $1"; usage; exit 2 ;;
   esac
@@ -100,6 +111,82 @@ if [ -z "$HOSTNAME" ]; then
 fi
 # Normalise: tailscale wants a DNS-ish label.
 HOSTNAME="$(printf '%s' "$HOSTNAME" | tr ' -' '--' | tr '[:upper:]' '[:lower:]')"
+
+# ---------------------------------------------------------------------------
+# --update mode: read base + key from existing config if not provided
+# ---------------------------------------------------------------------------
+if [ "$UPDATE" = "1" ] && { [ -z "$BASE" ] || [ -z "$KEY" ]; }; then
+  CONFIG_DIR="$HOME/.config/opencode"
+  CONFIG="$CONFIG_DIR/opencode.jsonc"
+  if [ -f "$CONFIG" ]; then
+    info "reading base + key from existing config ($CONFIG)…"
+    # Extract the first provider's baseURL and apiKey from the merged config.
+    # The Python helper below parses JSONC (comments + trailing commas).
+    eval "$(python3 - "$CONFIG" <<'MTPLX_READ_CFG'
+import json, sys, os, re
+
+cfg_path = sys.argv[1]
+with open(cfg_path) as f:
+    text = f.read()
+
+# Strip // and /* */ comments (string-aware) and trailing commas (string-aware).
+def strip_jsonc(text):
+    out, i, n = [], 0, len(text)
+    in_str = esc = False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if esc: esc = False
+            elif c == "\\": esc = True
+            elif c == '"': in_str = False
+            i += 1
+            continue
+        if c == '"': in_str = True; out.append(c); i += 1; continue
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n": i += 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"): i += 1
+            i += 2
+            continue
+        if c == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n": j += 1
+            if j < n and text[j] in "}]": i += 1; continue
+        out.append(c); i += 1
+    return "".join(out)
+
+try:
+    cfg = json.loads(strip_jsonc(text))
+except Exception:
+    sys.exit(1)
+
+providers = cfg.get("providers", {})
+for pid in ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext"]:
+    if pid in providers:
+        settings = providers[pid].get("settings", {})
+        base_url = settings.get("baseURL", "")
+        api_key = settings.get("apiKey", "")
+        if base_url and api_key:
+            # baseURL is like https://host.ts.net/mtplx-27b/v1 — strip provider suffix
+            # to get the base origin
+            base_origin = re.sub(r'/mtplx(-\w+)?(/v1)?$', '', base_url)
+            print(f'BASE="{base_origin}"')
+            print(f'KEY="{api_key}"')
+            break
+MTPLX_READ_CFG
+)"
+    if [ -n "$BASE" ] && [ -n "$KEY" ]; then
+      ok "found base=$BASE key=${KEY:0:8}… in existing config"
+    else
+      warn "existing config found but could not read base + key — falling through to normal setup"
+    fi
+  else
+    warn "no existing config found ($CONFIG) — falling through to normal setup"
+  fi
+fi
 
 if [ -z "$BASE" ] || [ -z "$KEY" ]; then
   err "both --base and --key are required."
@@ -114,6 +201,14 @@ case "$BASE" in
 esac
 
 say "MTPLX client installer (v${INSTALLER_VERSION})"
+if [ "$UPDATE" = "1" ]; then
+  say ""
+  say "${O}─── update mode ───${C}"
+  say "Re-applying plugins and config merge using credentials already stored"
+  say "in your opencode.jsonc.  Nothing is deleted; your other providers are"
+  say "preserved."
+  say ""
+fi
 info "host origin : $BASE"
 info "tailscale   : $HOSTNAME"
 info "api key     : ${KEY:0:8}… (omitted)"
