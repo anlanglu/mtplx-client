@@ -10,7 +10,7 @@ at the shared MTPLX model router on the host MacBook. There are two installers:
 
 ## What you get
 
-Five local MTPLX models run on the host via a FIFO RAM queue/router
+Six local MTPLX models run on the host via a FIFO RAM queue/router
 (port 8100), exposed over Tailscale. You run your own OpenCode locally, so
 only prompts and token streams cross the wire (~1.2 MB/s upload).
 
@@ -23,9 +23,17 @@ only prompts and token streams cross the wire (~1.2 MB/s upload).
 | `mtplx-35b` | Qwen3.6 35B-A3B | 6 GB |
 | `mtplx-inkling` | Inkling 2 Mini | 6 GB |
 | `mtplx-flashnext` | Qwen3.8 Flash-Next 125B-A6B | 6 GB |
+| `mtplx-sushi` | Qwen3.8 Flash-Next Uncensored 125B-A6B *(restricted)* | 6 GB |
 
 Flash-Next loads ~99 GB and evicts other models — the first request triggers a
 brief 503 on the other models. That's expected.
+
+**`mtplx-sushi` is restricted.** Only the Anlang, Sean McGough, and admin keys
+are granted the `restricted` class, so only those can use it; everyone else gets
+`403 model_not_allowed` if they select it. It is the uncensored "Sushi" mixed
+3/4/8-bit build: ~66 GB of weights plus a ~95 GiB on-SSD n-gram table, so its
+resident footprint needs the whole machine — run it in isolation (stop the other
+models) until the real footprint has been validated by manual test.
 
 ### Media generation (runs on the host)
 
@@ -87,7 +95,7 @@ chmod +x mtplx-client-install.sh
    host's image and video job services — see Media generation above; also
    shipped in this repo under `plugins/`). Use `--skip-image` to skip the
    media plugin
-4. Writes `~/.config/opencode/opencode.jsonc` with all 5 providers and both
+4. Writes `~/.config/opencode/opencode.jsonc` with all 6 providers and both
    plugins
 5. Logs you in to Tailscale if needed, then verifies connectivity to the
    router and the host's image and video services
@@ -119,7 +127,7 @@ cd C:\Users\<user>\Downloads
    version) and the `mtplx-image-generation` plugin — image and video
    generation run on the host, so Windows gets them too (`-SkipImage`
    skips the media tools)
-4. Writes `%USERPROFILE%\.config\opencode\opencode.jsonc` with all 5
+4. Writes `%USERPROFILE%\.config\opencode\opencode.jsonc` with all 6
    providers and both plugins
 5. Logs you in to Tailscale if needed, then verifies connectivity to the
    router and the host's image and video services

@@ -4,7 +4,7 @@
     One-shot installer for the MTPLX *client* side of the shared-models setup.
 .DESCRIPTION
     Run this on each remote person's Windows machine. It does everything a
-    remote user needs to use the five MTPLX models through their own local
+    remote user needs to use the six MTPLX models through their own local
     OpenCode, over Tailscale:
 
       1. Installs Tailscale            (winget install --id Tailscale.Tailscale)
@@ -13,7 +13,7 @@
          mtplx-image-generation (`generate_image` and `generate_video` tools
          that call the host's media job services — nothing model-related is
          installed here)
-      4. Writes ~/.config/opencode/opencode.jsonc so all five MTPLX providers
+      4. Writes ~/.config/opencode/opencode.jsonc so all six MTPLX providers
          point at the host's Tailscale URL with your personal API key
       5. Logs Tailscale in (prints a URL you click exactly once)
 
@@ -191,7 +191,7 @@ if ($Update -and ((-not $Base) -or (-not $Key))) {
     if (Test-Path $OC_CONFIG_FILE) {
         Info "reading base + key from existing config ($OC_CONFIG_FILE)..."
         $jsonc = Get-Content -Raw -Path $OC_CONFIG_FILE
-        foreach ($pid0 in @('mtplx', 'mtplx-27b', 'mtplx-35b', 'mtplx-inkling', 'mtplx-flashnext')) {
+        foreach ($pid0 in @('mtplx', 'mtplx-27b', 'mtplx-35b', 'mtplx-inkling', 'mtplx-flashnext', 'mtplx-sushi')) {
             # Match the provider's whole block (allows one nesting level,
             # which is all our generated config has) and pull its settings.
             $re = '"' + $pid0 + '"\s*:\s*\{(?:[^{}]|\{[^{}]*\})*\}'
@@ -427,7 +427,7 @@ if (Test-Path $PLUGIN_INDEX) {
     @"
 const mtplxProviderID = (input) =>
   input?.model?.providerID || input?.provider?.id;
-const mtplxProviderIDs = new Set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext"]);
+const mtplxProviderIDs = new Set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi"]);
 
 const mtplxInjectedOutputCap = 32000;
 const mtplxRequestedOutputHeader = "x-mtplx-max-response-tokens";
@@ -510,7 +510,7 @@ export default {
       event.headers["x-mtplx-session-id"] = String(event.sessionID);
       if (event.kind) event.headers["x-mtplx-request-kind"] = String(event.kind);
     };
-    for (const providerID of ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext"]) {
+    for (const providerID of ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi"]) {
       await ctx.session.hook("model.request", handler, { providerID });
     }
   }
@@ -1126,8 +1126,11 @@ for prefix, name, display_key in [
     ("mtplx-35b",       "MTPLX (Qwen3.6 35B-A3B)",           "Qwen3.6-35B-A3B-MTPLX-Optimized-Balance"),
     ("mtplx-inkling",   "MTPLX (Inkling 2 Mini)",            "Inkling-2-Mini-MTPLX-Optimized-Quality"),
     ("mtplx-flashnext", "MTPLX (Qwen3.8 Flash-Next 125B-A6B)","Qwen3.8-Flash-Next-MTPLX-Bare-Speed"),
+    ("mtplx-sushi",     "MTPLX (Qwen3.8 Flash-Next Uncensored 125B-A6B)","Qwen3.8-Flash-Next-Uncensored-MLX-Sushi-mixed-3-4-8bit-BF16-SSDNgram"),
 ]:
-    p = model_map[prefix]
+    p = model_map.get(prefix)
+    if p is None:
+        continue  # host hasn't published this model yet
     provs[prefix] = (name, p["id"], display_key)
 
 

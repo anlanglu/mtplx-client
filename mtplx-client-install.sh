@@ -6,7 +6,7 @@
 #
 # One-shot installer for the MTPLX *client* side of the shared-models setup.
 # Run this on each remote person's Mac. It does everything a remote user needs
-# to use the five MTPLX models through their own local OpenCode, over Tailscale:
+# to use the six MTPLX models through their own local OpenCode, over Tailscale:
 #
 #   1. Installs Tailscale            (brew install --cask tailscale)
 #   2. Installs OpenCode             (official installer, binary in ~/.opencode/bin)
@@ -14,7 +14,7 @@
 #      mtplx-image-generation (`generate_image` and `generate_video` tools
 #      that call the host's media job services — nothing model-related is
 #      installed on this machine)
-#   4. Writes ~/.config/opencode/opencode.jsonc so all five MTPLX providers
+#   4. Writes ~/.config/opencode/opencode.jsonc so all six MTPLX providers
 #      point at the host's Tailscale URL with your personal API key
 #   5. Logs Tailscale in (prints a URL you click exactly once)
 #   6. Verifies the connection to the host
@@ -81,7 +81,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-01-0100"
+INSTALLER_VERSION="2026-12-01-0200"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -164,7 +164,7 @@ except Exception:
     sys.exit(1)
 
 providers = cfg.get("providers", {})
-for pid in ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext"]:
+for pid in ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi"]:
     if pid in providers:
         settings = providers[pid].get("settings", {})
         base_url = settings.get("baseURL", "")
@@ -362,7 +362,7 @@ mkdir -p "$PLUGIN_DIR"
 cat > "$PLUGIN_DIR/index.js" <<'MTPLX_PLUGIN_INDEX'
 const mtplxProviderID = (input) =>
   input?.model?.providerID || input?.provider?.id;
-const mtplxProviderIDs = new Set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext"]);
+const mtplxProviderIDs = new Set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi"]);
 
 const mtplxInjectedOutputCap = 32000;
 const mtplxRequestedOutputHeader = "x-mtplx-max-response-tokens";
@@ -444,7 +444,7 @@ export default {
       event.headers["x-mtplx-session-id"] = String(event.sessionID);
       if (event.kind) event.headers["x-mtplx-request-kind"] = String(event.kind);
     };
-    for (const providerID of ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext"]) {
+    for (const providerID of ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi"]) {
       await ctx.session.hook("model.request", handler, { providerID });
     }
   }
@@ -1041,8 +1041,11 @@ for prefix, name, mid_key, display_key in [
     ("mtplx-35b",       "MTPLX (Qwen3.6 35B-A3B)",           "id",  "Qwen3.6-35B-A3B-MTPLX-Optimized-Balance"),
     ("mtplx-inkling",   "MTPLX (Inkling 2 Mini)",            "id",  "Inkling-2-Mini-MTPLX-Optimized-Quality"),
     ("mtplx-flashnext", "MTPLX (Qwen3.8 Flash-Next 125B-A6B)","id",  "Qwen3.8-Flash-Next-MTPLX-Bare-Speed"),
+    ("mtplx-sushi",     "MTPLX (Qwen3.8 Flash-Next Uncensored 125B-A6B)","id",  "Qwen3.8-Flash-Next-Uncensored-MLX-Sushi-mixed-3-4-8bit-BF16-SSDNgram"),
 ]:
-    p = model_map[prefix]
+    p = model_map.get(prefix)
+    if p is None:
+        continue  # host hasn't published this model yet
     provs[prefix] = (name, p[mid_key], display_key)
 
 def provider(pid, name, mid, display):
