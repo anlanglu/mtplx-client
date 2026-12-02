@@ -226,6 +226,10 @@ if ((-not $Base) -or (-not $Key)) {
     exit 2
 }
 
+# Normalise the host URL (a saved config can carry a trailing slash).
+$Base = $Base.Trim().TrimEnd('/')
+if ($Base -notmatch '^https?://') { $Base = "https://$Base" }
+
 # ---------------------------------------------------------------------------
 # Preflight
 # ---------------------------------------------------------------------------
@@ -324,9 +328,12 @@ if ($SkipOpencode) {
 } else {
     Step "2/5  Install OpenCode"
 
+    $ocOnPath = Get-Command opencode -ErrorAction SilentlyContinue
     if (Test-Path $OC_BIN) {
         $ver = & $OC_BIN --version 2>&1 | Select-String -Pattern "opencode" | Select-Object -First 1
         Ok "OpenCode already installed: $ver"
+    } elseif ($ocOnPath) {
+        Ok "OpenCode already installed: $($ocOnPath.Source)"
     } else {
         Info "Downloading OpenCode for Windows..."
 
@@ -338,7 +345,7 @@ if ($SkipOpencode) {
             if ($procArch -eq 12) { $arch = "arm64" }
         }
 
-        $downloadUrl = "https://github.com/sst/opencode/releases/latest/download/opencode_windows_${arch}.zip"
+        $downloadUrl = "https://github.com/anomalyco/opencode/releases/latest/download/opencode-windows-${arch}.zip"
         $tempZip = Join-Path $env:TEMP "opencode-windows-${arch}.zip"
 
         Info "URL: $downloadUrl"
