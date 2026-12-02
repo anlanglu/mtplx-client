@@ -322,9 +322,10 @@ if ($SkipTailscale) {
 # ---------------------------------------------------------------------------
 # Step 2/5: Install OpenCode
 # ---------------------------------------------------------------------------
-if ($SkipOpencode) {
+if ($SkipOpencode -or $Update) {
     Step "2/5  Install OpenCode (skipped)"
-    Info "-SkipOpencode set."
+    if ($Update) { Info "-Update: you already have OpenCode; not installing it again." }
+    else { Info "-SkipOpencode set." }
 } else {
     Step "2/5  Install OpenCode"
 

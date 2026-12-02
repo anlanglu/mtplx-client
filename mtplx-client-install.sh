@@ -2,7 +2,7 @@
 #
 # mtplx-client-install.sh
 #
-# Version: 2026-12-02-0051
+# Version: 2026-12-02-0057
 #
 # One-shot installer for the MTPLX *client* side of the shared-models setup.
 # Run this on each remote person's Mac. It does everything a remote user needs
@@ -81,7 +81,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-02-0051"
+INSTALLER_VERSION="2026-12-02-0057"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -318,9 +318,9 @@ fi
 # ---------------------------------------------------------------------------
 # 2. OpenCode
 # ---------------------------------------------------------------------------
-if [ "$SKIP_OC" = "1" ]; then
+if [ "$SKIP_OC" = "1" ] || [ "$UPDATE" = "1" ]; then
   step "OpenCode (skipped)"
-  info "--skip-opencode set."
+  if [ "$UPDATE" = "1" ]; then info "--update: you already have OpenCode; not installing it again."; else info "--skip-opencode set."; fi
 else
   step "2/5  Install OpenCode"
   if command -v opencode >/dev/null 2>&1; then
