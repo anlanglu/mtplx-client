@@ -268,7 +268,10 @@ export default Plugin.define({
             content:
               `Image saved to ${outPath} (${status.width}x${status.height}` +
               `${Number.isInteger(status.seed) ? `, seed ${status.seed}` : ""}). ` +
-              "Show it to the user by reading that file, and mention where it is. " +
+              "Tell the user where it is. Do NOT open or read the image file unless " +
+              "you know the current model accepts image input (many text-only " +
+              "models reject it); to turn it into 3D, pass this path straight to " +
+              "generate_3d, which needs no vision. " +
               "Powered by MiniMax-H3-Image.",
           };
         },
@@ -438,7 +441,7 @@ export default Plugin.define({
               `Video saved to ${outPath} (${status.duration || 5}s, ` +
               `${status.canvas || "16x9"}` +
               `${Number.isInteger(status.seed) ? `, seed ${status.seed}` : ""}). ` +
-              "Show it to the user by reading that file, and mention where it is. " +
+              "Tell the user where the video is; do not try to read it as text. " +
               "Powered by MiniMax-H3-Video.",
           };
         },
@@ -451,14 +454,18 @@ export default Plugin.define({
           "(GLB) with Microsoft TRELLIS.2-4B, generated on the MTPLX host " +
           "over the tailnet. Takes roughly 3-10 minutes (more at higher " +
           "resolution or if the queue is busy) and returns the path of the " +
-          "saved .glb. Works best on a single object on a plain background.",
+          "saved .glb. Works best on a single object on a plain background. " +
+          "Takes the image by file path (e.g. the path generate_image returned); " +
+          "you do not need to look at or read the image, so it works even when " +
+          "the current model has no vision.",
         input: {
           type: "object",
           properties: {
             image: {
               type: "string",
               description:
-                "Absolute path to the input image (PNG, JPEG or WebP). " +
+                "Absolute path to the input image file (PNG, JPEG or WebP); just pass " +
+                "the path, never read or attach the image first. " +
                 "Relative paths resolve from the home directory; ~ is expanded.",
             },
             pipeline_type: {
