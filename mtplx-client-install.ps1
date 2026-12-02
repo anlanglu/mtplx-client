@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     One-shot installer for the MTPLX *client* side of the shared-models setup.
@@ -176,11 +176,11 @@ $OC_CONFIG_DIR = Join-Path $OC_DIR "opencode"
 $OC_CONFIG_FILE = Join-Path $OC_CONFIG_DIR "opencode.jsonc"
 $OC_BIN_DIR = Join-Path $HOME_DIR ".opencode"
 $OC_BIN = Join-Path $OC_BIN_DIR "opencode.exe"
-$PLUGIN_DIR = Join-Path $OC_CONFIG_DIR "plugins" "mtplx-session-headers"
+$PLUGIN_DIR = Join-Path (Join-Path $OC_CONFIG_DIR "plugins") "mtplx-session-headers"
 $PLUGIN_INDEX = Join-Path $PLUGIN_DIR "index.js"
 $PLUGIN_SERVER = Join-Path $PLUGIN_DIR "server.js"
 $PLUGIN_PKG = Join-Path $PLUGIN_DIR "package.json"
-$IMAGE_PLUGIN_DIR = Join-Path $OC_CONFIG_DIR "plugins" "mtplx-image-generation"
+$IMAGE_PLUGIN_DIR = Join-Path (Join-Path $OC_CONFIG_DIR "plugins") "mtplx-image-generation"
 $IMAGE_PLUGIN_INDEX = Join-Path $IMAGE_PLUGIN_DIR "index.js"
 $IMAGE_PLUGIN_PKG = Join-Path $IMAGE_PLUGIN_DIR "package.json"
 
@@ -296,7 +296,7 @@ if ($SkipTailscale) {
             $tsExe = "$env:ProgramFiles\Tailscale\Tailscale.exe"
             if (Test-Path $tsExe) {
                 # Create a shim in a PATH location
-                $shimDir = Join-Path $HOME_DIR ".opencode" "bin"
+                $shimDir = Join-Path (Join-Path $HOME_DIR ".opencode") "bin"
                 if (-not (Test-Path $shimDir)) { New-Item -ItemType Directory -Path $shimDir -Force | Out-Null }
                 $shimPath = Join-Path $shimDir "tailscale.cmd"
                 @"
@@ -1414,7 +1414,7 @@ Step "5/5  Log in to Tailscale"
 if (-not (Test-Command "tailscale")) {
     # winget may place tailscale.exe in Program Files without refreshing PATH.
     $tsExe = "$env:ProgramFiles\Tailscale\Tailscale.exe"
-    $shimDir = Join-Path $HOME_DIR ".opencode" "bin"
+    $shimDir = Join-Path (Join-Path $HOME_DIR ".opencode") "bin"
     $shimPath = Join-Path $shimDir "tailscale.cmd"
     if (Test-Path $tsExe) {
         if (-not (Test-Path $shimDir)) { New-Item -ItemType Directory -Path $shimDir -Force | Out-Null }
