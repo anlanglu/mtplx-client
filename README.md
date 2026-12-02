@@ -188,7 +188,7 @@ Your API key and the host URL live in `~/.config/opencode/opencode.jsonc`
 
 All providers share these settings:
 
-- **context**: 65536
+- **context**: per model, set by the installer to match the host (9B and 27B 131072, 35B 262144, Inkling 196608, Flash-Next 98304, Sushi 262144)
 - **KV cache**: q8
 - **output**: 16384
 - **compaction**: `{ "auto": true, "buffer": "25%" }`

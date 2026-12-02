@@ -81,7 +81,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-02-1200"
+INSTALLER_VERSION="2026-12-02-1500"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -1223,6 +1223,17 @@ for prefix, name, mid_key, display_key in [
         continue  # host hasn't published this model yet
     provs[prefix] = (name, p[mid_key], display_key)
 
+# Context window per provider, matching the host's CONTEXT_WINDOW in
+# model-config/*.conf (sized from the 2026-12-02 memory/quality benchmark).
+CONTEXT = {
+    "mtplx": 131072,
+    "mtplx-27b": 131072,
+    "mtplx-35b": 262144,
+    "mtplx-inkling": 196608,
+    "mtplx-flashnext": 98304,
+    "mtplx-sushi": 262144,
+}
+
 def provider(pid, name, mid, display):
     return {
         "name": name,
@@ -1244,7 +1255,7 @@ def provider(pid, name, mid, display):
                     "output": ["text"],
                     "reasoning": {"supported": True},
                 },
-                "limit": {"context": 65536, "output": 16384},
+                "limit": {"context": CONTEXT.get(pid, 65536), "output": 16384},
             }
         },
     }
