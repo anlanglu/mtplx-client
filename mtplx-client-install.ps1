@@ -149,7 +149,8 @@ if ($PSCmdlet.ParameterSetName -eq "") {
             "-SkipImage"    { $SkipImage = $true; break }
             "-NoVerify"     { $NoVerify = $true; break }
             "-Update"       { $Update = $true; break }
-            "-h", "-Help"   { Get-HelpText; exit 0 }
+            "-h"            { Get-HelpText; exit 0 }
+            "-Help"         { Get-HelpText; exit 0 }
             default         { Err "unknown argument: $($args[$i])"; Get-HelpText; exit 2 }
         }
     }

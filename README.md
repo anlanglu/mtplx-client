@@ -195,6 +195,19 @@ All providers share these settings:
 
 ## Troubleshooting
 
+### Windows: "is not digitally signed" / script will not run
+
+Windows blocks scripts downloaded from the internet. Unblock this one file,
+then run it as usual:
+
+```powershell
+Unblock-File .\mtplx-client-install.ps1
+.\mtplx-client-install.ps1 -Update
+```
+
+Or bypass the policy for a single run, without changing any setting:
+`powershell -ExecutionPolicy Bypass -File .\mtplx-client-install.ps1 -Update`.
+
 ### "Could not connect" / "NeedsLogin"
 
 Open the Tailscale app and log in. The installer handles this automatically on
