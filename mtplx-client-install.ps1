@@ -533,13 +533,15 @@ if ($SkipImage) {
     $imgIndex = @'
 // MTPLX media generation via MiniMax H3-Image / H3-Video, run on the host.
 //
-// Registers two agent-callable tools, `generate_image` and `generate_video`,
-// that call the host's job services over the tailnet:
+// Registers three agent-callable tools, `generate_image`, `generate_video`
+// and `generate_3d` (Microsoft TRELLIS.2-4B, photo -> textured GLB), that call
+// the host's job services over the tailnet:
 //
-//   POST <base>/image|video/v1/jobs          -> submit, job id + queue pos
-//   GET  <base>/image|video/v1/jobs/<id>     -> poll status (position too)
+//   POST <base>/image|video|3d/v1/jobs       -> submit, job id + queue pos
+//   GET  <base>/image|video|3d/v1/jobs/<id>  -> poll status (position too)
 //   GET  <base>/image/v1/jobs/<id>/image     -> finished PNG
 //   GET  <base>/video/v1/jobs/<id>/video     -> finished MP4
+//   GET  <base>/3d/v1/jobs/<id>/model        -> finished GLB
 //
 // The host serialises jobs behind one MLX lock, so any number of clients can
 // fire at once; each one sees its queue position here through
@@ -567,10 +569,15 @@ const BASE = "__MTPLX_BASE__"; // e.g. https://host.tailnet.ts.net
 const KEY = "__MTPLX_KEY__";   // your mtr_... API key
 const IMG_API = `${BASE}/image`;
 const VID_API = `${BASE}/video`;
+const T3D_API = `${BASE}/3d`;
 
 const IMG_OUT_DIR = path.join(os.homedir(), ".mtplx", "h3-image-mlx", "out");
 const VID_OUT_DIR = path.join(os.homedir(), ".mtplx", "h3-video-mlx", "out");
 
+const T3D_OUT_DIR = path.join(os.homedir(), ".mtplx", "trellis-silicon", "out");
+
+const T3D_POLL_MS = 10000;
+const T3D_TIMEOUT_MS = 2 * 60 * 60 * 1000; // queue + generation combined
 const IMG_POLL_MS = 5000;
 const IMG_TIMEOUT_MS = 60 * 60 * 1000; // queue + generation combined
 const VID_POLL_MS = 60000;              // video jobs run for hours
@@ -966,6 +973,167 @@ export default Plugin.define({
               `${Number.isInteger(status.seed) ? `, seed ${status.seed}` : ""}). ` +
               "Show it to the user by reading that file, and mention where it is. " +
               "Powered by MiniMax-H3-Video.",
+          };
+        },
+      });
+
+      editor.add({
+        name: "generate_3d",
+        description:
+          "Turn a photo or picture of an object into a textured 3D model " +
+          "(GLB) with Microsoft TRELLIS.2-4B, generated on the MTPLX host " +
+          "over the tailnet. Takes roughly 3-10 minutes (more at higher " +
+          "resolution or if the queue is busy) and returns the path of the " +
+          "saved .glb. Works best on a single object on a plain background.",
+        input: {
+          type: "object",
+          properties: {
+            image: {
+              type: "string",
+              description:
+                "Absolute path to the input image (PNG, JPEG or WebP). " +
+                "Relative paths resolve from the home directory; ~ is expanded.",
+            },
+            pipeline_type: {
+              type: "string",
+              enum: ["512", "1024", "1024_cascade"],
+              description:
+                "Resolution. 512 (default) is fastest; 1024 and 1024_cascade " +
+                "give denser geometry and take roughly 8+ minutes.",
+            },
+            texture_size: {
+              type: "integer",
+              enum: [512, 1024, 2048],
+              description: "PBR texture resolution. Default 1024.",
+            },
+            texture: {
+              type: "boolean",
+              description: "Bake textures (default true). False exports geometry only.",
+            },
+            steps: {
+              type: "integer",
+              description: "Optional sampler steps, 4-50 (default ~12; 8 is faster).",
+            },
+            seed: {
+              type: "integer",
+              description: "Optional seed for reproducible output (default 42).",
+            },
+            output_path: {
+              type: "string",
+              description:
+                "Optional path to store the GLB. Absolute, or relative to the " +
+                "home directory; ~ is expanded. A directory (or a path without " +
+                ".glb) gets a generated file name inside it. " +
+                "Default: ~/.mtplx/trellis-silicon/out/.",
+            },
+          },
+          required: ["image"],
+          additionalProperties: false,
+        },
+        options: { codemode: false },
+        execute: async (input, context) => {
+          if (!installed) {
+            return {
+              content:
+                "3D generation is not configured: this plugin still holds the " +
+                "__MTPLX_BASE__/__MTPLX_KEY__ placeholders. Run the MTPLX client " +
+                "installer, or edit ~/.config/opencode/plugins/mtplx-image-generation/index.js " +
+                "and replace them with your host URL and mtr_ key.",
+            };
+          }
+
+          const imgPath = path.resolve(
+            os.homedir(),
+            String(input.image || "").trim().replace(/^~/, os.homedir()),
+          );
+          if (!input.image || !existsSync(imgPath)) {
+            return { content: `Input image not found: ${imgPath}` };
+          }
+          const body = {};
+          try {
+            body.image_base64 = (await inlineImage(imgPath)).data_base64;
+          } catch (e) {
+            return { content: String(e.message || e) };
+          }
+          if (["512", "1024", "1024_cascade"].includes(input.pipeline_type))
+            body.pipeline_type = input.pipeline_type;
+          if ([512, 1024, 2048].includes(input.texture_size))
+            body.texture_size = input.texture_size;
+          if (typeof input.texture === "boolean") body.texture = input.texture;
+          if (Number.isInteger(input.steps)) body.steps = input.steps;
+          if (Number.isInteger(input.seed)) body.seed = input.seed;
+
+          let job;
+          try {
+            const res = await request(`${T3D_API}/v1/jobs`, {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${KEY}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify(body),
+              signal: context.signal,
+            });
+            job = await res.json();
+          } catch (e) {
+            return {
+              content:
+                `Could not submit the 3D job to the MTPLX host (${T3D_API}): ` +
+                `${String(e).slice(0, 300)}. Check Tailscale is up and the host's ` +
+                "3D service is running and set up.",
+            };
+          }
+
+          let status = job;
+          const deadline = Date.now() + T3D_TIMEOUT_MS;
+          while (status.status === "queued" || status.status === "running") {
+            if (Date.now() > deadline) {
+              return {
+                content:
+                  `Job ${job.job_id} is still ${status.status} after ` +
+                  `${T3D_TIMEOUT_MS / 60000} minutes; check back with ` +
+                  `GET ${T3D_API}/v1/jobs/${job.job_id}.`,
+              };
+            }
+            const pos =
+              typeof status.position === "number" ? status.position : null;
+            await context.progress({
+              status:
+                status.status === "running"
+                  ? "TRELLIS.2 is building your 3D model…"
+                  : `Waiting for TRELLIS.2 (${pos === 0 ? "next in" : pos} in front of the queue)…`,
+            });
+            await sleep(T3D_POLL_MS);
+            status = await jobStatus(T3D_API, job.job_id, context.signal);
+          }
+
+          if (status.status !== "done") {
+            return {
+              content: `3D job ${job.job_id} ${status.status}: ${status.error || "no further detail"}.`,
+            };
+          }
+
+          const outPath = resolveOutput(
+            typeof input.output_path === "string" ? input.output_path.trim() : "",
+            T3D_OUT_DIR,
+            "trellis",
+            "glb",
+          );
+          await mkdir(path.dirname(outPath), { recursive: true });
+          const res = await request(`${T3D_API}/v1/jobs/${job.job_id}/model`, {
+            headers: { Authorization: `Bearer ${KEY}` },
+            signal: context.signal,
+          });
+          await writeFile(outPath, Buffer.from(await res.arrayBuffer()));
+
+          return {
+            content:
+              `3D model saved to ${outPath} (${status.pipeline_type || "512"} ` +
+              `pipeline, ${status.texture_size || 1024}px textures` +
+              `${Number.isInteger(status.seed) ? `, seed ${status.seed}` : ""}). ` +
+              "Tell the user where the file is; open it in any GLB viewer " +
+              "(Blender, macOS Quick Look, https://gltf-viewer.donmccurdy.com). " +
+              "Powered by Microsoft TRELLIS.2-4B.",
           };
         },
       });

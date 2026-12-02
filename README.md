@@ -58,6 +58,16 @@ weights are gated behind the MiniMax Community License (not usable in
 US/EU/UK/South Korea, and not for improving other AI models). Use
 `--skip-image` / `-SkipImage` if you don't want either tool at all.
 
+### Image-to-3D (runs on the host)
+
+The same plugin also registers `generate_3d`: give it a photo of an object and
+the host builds a textured GLB with **Microsoft TRELLIS.2-4B**
+(`~/.mtplx/trellis-silicon/out/` by default, or any `output_path`). Roughly
+3 minutes at the default `512` pipeline and 8+ minutes at `1024` /
+`1024_cascade`, plus any queue wait. Nothing to install locally; re-run the
+installer with `--update` (`-Update` on Windows) to pick the tool up. Weights
+are MIT-licensed code plus the DINOv3 license; the host admin has accepted it.
+
 ## Prerequisites
 
 1. **Tailscale access** — your machine must be in the host's tailnet. The
