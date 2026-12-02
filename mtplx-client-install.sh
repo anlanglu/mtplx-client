@@ -2,7 +2,7 @@
 #
 # mtplx-client-install.sh
 #
-# Version: 2026-12-01-0100
+# Version: 2026-12-02-0041
 #
 # One-shot installer for the MTPLX *client* side of the shared-models setup.
 # Run this on each remote person's Mac. It does everything a remote user needs
@@ -81,7 +81,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-01-0200"
+INSTALLER_VERSION="2026-12-02-0041"
 
 # ---------------------------------------------------------------------------
 # Arguments
