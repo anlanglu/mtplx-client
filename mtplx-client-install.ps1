@@ -98,7 +98,7 @@ function Err($text)  { Write-Output "  [x] $text" -ErrorAction Continue }
 function Step($text) { Write-Output "`n== $text ==" }
 
 function Get-HelpText {
-    Get-Help $MyInvocation.MyCommand.Path -Examples | Out-String | Write-Output
+    Get-Help $PSCommandPath -Examples | Out-String | Write-Output
     Write-Output ""
     Write-Output "Usage: .\mtplx-client-install.ps1 -Base <url> -Key <key> [-Hostname <name>] [-Fresh]"
     Write-Output ""
@@ -193,18 +193,19 @@ if ($Update -and ((-not $Base) -or (-not $Key))) {
         Info "reading base + key from existing config ($OC_CONFIG_FILE)..."
         $jsonc = Get-Content -Raw -Path $OC_CONFIG_FILE
         foreach ($pid0 in @('mtplx', 'mtplx-27b', 'mtplx-35b', 'mtplx-inkling', 'mtplx-flashnext', 'mtplx-sushi')) {
-            # Match the provider's whole block (allows one nesting level,
-            # which is all our generated config has) and pull its settings.
-            $re = '"' + $pid0 + '"\s*:\s*\{(?:[^{}]|\{[^{}]*\})*\}'
-            if ($jsonc -match $re) {
-                $chunk = $Matches[0]
+            # Find this provider, then take the first baseURL/apiKey after it:
+            # "settings" comes before the (deeply nested) "models", and the
+            # baseURL must end in /<provider>/v1 so we never read a neighbour's.
+            $at = $jsonc.IndexOf('"' + $pid0 + '"')
+            if ($at -ge 0) {
+                $chunk = $jsonc.Substring($at)
                 $b = ''; $k = ''
                 if ($chunk -match '"baseURL"\s*:\s*"([^"]+)"') { $b = $Matches[1] }
                 if ($chunk -match '"apiKey"\s*:\s*"([^"]+)"')  { $k = $Matches[1] }
-                if ($b -and $k) {
-                    # baseURL looks like https://host.ts.net/mtplx-27b/v1 —
+                if ($b -and $k -and $b -match ('/' + [regex]::Escape($pid0) + '(/v1)?/?$')) {
+                    # baseURL looks like https://host.ts.net/mtplx-27b/v1 -
                     # strip the provider suffix to recover the base origin.
-                    $Base = $b -replace '/(mtplx(-[0-9a-z]+)?)(/v1)?$', ''
+                    $Base = $b -replace ('/' + [regex]::Escape($pid0) + '(/v1)?/?$'), ''
                     $Key = $k
                     Ok "found base=$Base key=$($Key.Substring(0, [Math]::Min(8, $Key.Length)))... in existing config"
                     break
