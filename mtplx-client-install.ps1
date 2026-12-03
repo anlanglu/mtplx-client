@@ -518,6 +518,20 @@ function Update-OpenCode {
     foreach ($exe in $exes) {
         $have = Get-SemVer ((& $exe --version 2>&1 | Out-String))
         if ($want -and $have -and $have -ge $want) { Ok "OpenCode at $exe is $have (current)"; continue }
+        # The copy this installer manages came from the release zip. `opencode
+        # upgrade` cannot update it ("installation method not found": it only
+        # knows curl/npm/pnpm/bun/yarn/vp/brew/winget), so replace it directly.
+        if ($Tag -and $exe -eq $OC_BIN) {
+            Info "OpenCode at $exe (version $have) came from the release zip; replacing it with $Tag..."
+            Install-OpenCodeZip $Tag
+            if ($script:OcZipOk) {
+                $after = Get-SemVer ((& $OC_BIN --version 2>&1 | Out-String))
+                if ($after) { Ok "OpenCode at $OC_BIN is now $after" }
+            } else {
+                Warn "Could not install OpenCode $Tag. Install it from https://opencode.ai/v2/docs and re-run this script."
+            }
+            continue
+        }
         Info "Upgrading OpenCode at $exe (version $have)..."
         $oldEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"   # upgrade writes progress to stderr
@@ -539,16 +553,6 @@ function Update-OpenCode {
         $moved = $after -and (($want -and $after -ge $want) -or (-not $want -and $have -and $after -gt $have))
         if ($moved) { Ok "OpenCode at $exe is now $after"; continue }
         Warn "'opencode upgrade' left $exe at $after. It said: $upOut"
-        if ($Tag -and $exe -eq $OC_BIN) {
-            Info "Replacing it with $Tag from the release zip instead..."
-            Install-OpenCodeZip $Tag
-            if ($script:OcZipOk) {
-                $after = Get-SemVer ((& $OC_BIN --version 2>&1 | Out-String))
-                if ($after) { Ok "OpenCode at $OC_BIN is now $after" }
-            } else {
-                Warn "Could not install OpenCode $Tag. Install it from https://opencode.ai and re-run this script."
-            }
-        }
     }
 
     # Which one does a new terminal run? Say so if it is still old.
@@ -557,7 +561,8 @@ function Update-OpenCode {
         $fv = Get-SemVer ((& $first.Source --version 2>&1 | Out-String))
         Info "'opencode' in a new terminal runs $($first.Source) (version $fv)"
         if ($want -and $fv -and $fv -lt $want) {
-            Warn "That copy is still older than $want. Run:  `"$($first.Source)`" upgrade $Tag"
+            $mj = if ($fv.Major -lt $want.Major) { "--major " } else { "" }
+            Warn "That copy is still older than $want. Run:  `"$($first.Source)`" upgrade $mj$Tag"
             Warn "or delete it so the newer copy in $OC_BIN_DIR is used."
         }
     }
