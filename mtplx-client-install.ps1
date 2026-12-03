@@ -441,6 +441,7 @@ function Get-SemVer {
 function Install-OpenCodeZip {
     param([string]$Tag)
     $script:OcZipOk = $false
+    $ProgressPreference = "SilentlyContinue"   # PS 5.1's progress bar slows Invoke-WebRequest to a crawl
     Info "Downloading OpenCode for Windows..."
 
     # Detect architecture
@@ -521,8 +522,9 @@ function Update-OpenCode {
         $oldEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"   # upgrade writes progress to stderr
         try {
-            if ($Tag) { $upOut = (& $exe upgrade $Tag 2>&1 | ForEach-Object { "$_" }) -join "`n" }
-            else      { $upOut = (& $exe upgrade 2>&1 | ForEach-Object { "$_" }) -join "`n" }
+            Info "  (this downloads OpenCode, ~100 MB; usually under a minute, up to a few on a slow link)"
+            if ($Tag) { $upOut = (& $exe upgrade $Tag 2>&1 | ForEach-Object { Write-Host "    $_"; "$_" }) -join "`n" }
+            else      { $upOut = (& $exe upgrade 2>&1 | ForEach-Object { Write-Host "    $_"; "$_" }) -join "`n" }
         } finally {
             $ErrorActionPreference = $oldEap
         }
