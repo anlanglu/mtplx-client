@@ -497,41 +497,60 @@ function Install-OpenCodeZip {
     }
 }
 
-# Bring an existing OpenCode up to the newest release: `opencode upgrade <tag>`
-# first, and if that does not take, replace the copy this installer manages.
-# Only current OpenCode versions are supported (older ones read a different
-# config format).
+# Bring every OpenCode on this machine up to the newest release: each copy on
+# PATH plus the one this installer manages. `opencode upgrade <tag>` first (a
+# plain `opencode upgrade` if the release lookup failed); if that does not take
+# for the managed copy, replace it from the zip. Only current OpenCode versions
+# are supported (older ones read a different config format).
 function Update-OpenCode {
-    param([string]$Exe, [string]$Tag)
-    if (-not $Tag) { return }
+    param([string]$Tag)
     $want = Get-SemVer $Tag
-    $have = Get-SemVer ((& $Exe --version 2>&1 | Out-String))
-    if ($have -and $want -and $have -ge $want) { return }
-    Info "OpenCode $have is older than $want; upgrading (opencode upgrade $Tag)..."
-    $oldEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"   # upgrade writes progress to stderr
-    try {
-        $upOut = (& $Exe upgrade $Tag 2>&1 | ForEach-Object { "$_" }) -join "`n"
-    } finally {
-        $ErrorActionPreference = $oldEap
+    $exes = @()
+    foreach ($c in @(Get-Command opencode -All -ErrorAction SilentlyContinue)) {
+        if ($c.Source) { $exes += [string]$c.Source }
     }
-    $after = Get-SemVer ((& $Exe --version 2>&1 | Out-String))
-    if ($after -and $after -ge $want) {
-        Ok "OpenCode upgraded to $after"
-        return
-    }
-    Warn "'opencode upgrade' did not change the version (still $after): $upOut"
-    if (Test-Path $OC_BIN) {
-        Info "Replacing the installed copy with $Tag instead..."
-        Install-OpenCodeZip $Tag
-        if ($script:OcZipOk) {
-            $after = Get-SemVer ((& $OC_BIN --version 2>&1 | Out-String))
-            if ($after) { Ok "OpenCode is now $after" }
-        } else {
-            Warn "Could not install OpenCode $Tag. Install it from https://opencode.ai and re-run this script."
+    if ((Test-Path $OC_BIN) -and ($exes -notcontains $OC_BIN)) { $exes += $OC_BIN }
+    $exes = @($exes | Select-Object -Unique)
+    if ($exes.Count -eq 0) { return }
+    if (-not $want) { Warn "Could not look up the newest OpenCode release (GitHub unreachable or rate-limited); trying a plain 'opencode upgrade'." }
+
+    foreach ($exe in $exes) {
+        $have = Get-SemVer ((& $exe --version 2>&1 | Out-String))
+        if ($want -and $have -and $have -ge $want) { Ok "OpenCode at $exe is $have (current)"; continue }
+        Info "Upgrading OpenCode at $exe (version $have)..."
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"   # upgrade writes progress to stderr
+        try {
+            if ($Tag) { $upOut = (& $exe upgrade $Tag 2>&1 | ForEach-Object { "$_" }) -join "`n" }
+            else      { $upOut = (& $exe upgrade 2>&1 | ForEach-Object { "$_" }) -join "`n" }
+        } finally {
+            $ErrorActionPreference = $oldEap
         }
-    } else {
-        Warn "Upgrade OpenCode yourself (https://opencode.ai) and re-run this script."
+        $after = Get-SemVer ((& $exe --version 2>&1 | Out-String))
+        $moved = $after -and (($want -and $after -ge $want) -or (-not $want -and $have -and $after -gt $have))
+        if ($moved) { Ok "OpenCode at $exe is now $after"; continue }
+        Warn "'opencode upgrade' left $exe at $after. It said: $upOut"
+        if ($Tag -and $exe -eq $OC_BIN) {
+            Info "Replacing it with $Tag from the release zip instead..."
+            Install-OpenCodeZip $Tag
+            if ($script:OcZipOk) {
+                $after = Get-SemVer ((& $OC_BIN --version 2>&1 | Out-String))
+                if ($after) { Ok "OpenCode at $OC_BIN is now $after" }
+            } else {
+                Warn "Could not install OpenCode $Tag. Install it from https://opencode.ai and re-run this script."
+            }
+        }
+    }
+
+    # Which one does a new terminal run? Say so if it is still old.
+    $first = Get-Command opencode -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($first) {
+        $fv = Get-SemVer ((& $first.Source --version 2>&1 | Out-String))
+        Info "'opencode' in a new terminal runs $($first.Source) (version $fv)"
+        if ($want -and $fv -and $fv -lt $want) {
+            Warn "That copy is still older than $want. Run:  `"$($first.Source)`" upgrade $Tag"
+            Warn "or delete it so the newer copy in $OC_BIN_DIR is used."
+        }
     }
 }
 
@@ -545,13 +564,9 @@ if ($SkipOpencode -or $Update) {
     $ocOnPath = Get-Command opencode -ErrorAction SilentlyContinue
     $ocTag = Get-LatestOpenCodeTag
     if ($ocTag) { Info "Newest OpenCode release: $ocTag" }
-    if (Test-Path $OC_BIN) {
-        $ver = & $OC_BIN --version 2>&1 | Select-String -Pattern "opencode" | Select-Object -First 1
-        Ok "OpenCode already installed: $ver"
-        Update-OpenCode -Exe $OC_BIN -Tag $ocTag
-    } elseif ($ocOnPath) {
-        Ok "OpenCode already installed: $($ocOnPath.Source)"
-        Update-OpenCode -Exe $ocOnPath.Source -Tag $ocTag
+    if ((Test-Path $OC_BIN) -or $ocOnPath) {
+        Ok "OpenCode already installed: $(if (Test-Path $OC_BIN) { $OC_BIN } else { $ocOnPath.Source })"
+        Update-OpenCode -Tag $ocTag
     } else {
         Install-OpenCodeZip $ocTag
         if (-not $script:OcZipOk) { exit 1 }
@@ -1946,8 +1961,8 @@ if ($NoVerify) {
                 $newTag = Get-LatestOpenCodeTag
                 $haveV = Get-SemVer $ocVer
                 $wantV = Get-SemVer $newTag
-                if ($newTag -and $haveV -and $wantV -and $haveV -lt $wantV) {
-                    Update-OpenCode -Exe $ocExe -Tag $newTag
+                if (-not $newTag -or ($haveV -and $wantV -and $haveV -lt $wantV)) {
+                    Update-OpenCode -Tag $newTag
                     $ocVer2 = (& $ocExe --version 2>&1 | Out-String).Trim()
                     $ocModels2 = (& $ocExe models 2>&1 | Out-String)
                     $mtplxModels2 = @($ocModels2 -split "`r?`n" | Where-Object { $_ -match '^mtplx' })
