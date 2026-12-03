@@ -371,7 +371,8 @@ if ($SkipOpencode -or $Update) {
             Expand-Archive -Path $tempZip -DestinationPath $extractDir -Force
 
             # Find the binary (may be in a subfolder)
-            $exeFiles = Get-ChildItem $extractDir -Filter "opencode.exe" -Recurse
+            # @() keeps a single match an array: under StrictMode a lone FileInfo has no .Count
+            $exeFiles = @(Get-ChildItem $extractDir -Filter "opencode.exe" -Recurse)
             if ($exeFiles.Count -eq 0) {
                 Err "No opencode.exe found in downloaded zip"
                 exit 1
@@ -1648,7 +1649,7 @@ if ($NoVerify) {
     # Check model endpoint with key (Authorization: Bearer, matching macOS script)
     Info "Checking model endpoint with API key..."
     try {
-        $models = curl -fsS -m 20 -H "Authorization: Bearer ${Key}" "${Base}/mtplx-27b/v1/models" 2>&1
+        $models = curl -fsS -m 20 -H "Authorization: Bearer ${Key}" "${Base}/v1/models" 2>&1
         if ($models -match "mtplx-27b" -or $models -match "data") {
             Ok "key accepted — model list:"
             $models | python3 -c "import sys,json
@@ -1660,7 +1661,7 @@ except Exception: print('    '+sys.stdin.read()[:200])" 2>$null
             Warn "Model endpoint returned unexpected response: $models"
         }
     } catch {
-        Err "the router rejected the key (or the 27B path is down)."
+        Err "the router rejected the key (or the host is down)."
         Err "  → check the key; the host revokes with './mtplx-router.sh key rm <name>'."
     }
 
