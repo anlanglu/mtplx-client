@@ -523,8 +523,15 @@ function Update-OpenCode {
         $ErrorActionPreference = "Continue"   # upgrade writes progress to stderr
         try {
             Info "  (this downloads OpenCode, ~100 MB; usually under a minute, up to a few on a slow link)"
-            if ($Tag) { $upOut = (& $exe upgrade $Tag 2>&1 | ForEach-Object { Write-Host "    $_"; "$_" }) -join "`n" }
-            else      { $upOut = (& $exe upgrade 2>&1 | ForEach-Object { Write-Host "    $_"; "$_" }) -join "`n" }
+            # Without --major, `opencode upgrade` stays within the current major
+            # version (1.x never reaches 2.x). Only pass it when crossing a major
+            # version: current 2.x builds do not list the flag.
+            $wantMajor = if ($want) { $want.Major } else { 2 }
+            $uargs = @("upgrade")
+            if ($have -and $have.Major -lt $wantMajor) { $uargs += "--major" }
+            if ($Tag) { $uargs += $Tag }
+            Info "  running: opencode $($uargs -join ' ')"
+            $upOut = (& $exe @uargs 2>&1 | ForEach-Object { Write-Host "    $_"; "$_" }) -join "`n"
         } finally {
             $ErrorActionPreference = $oldEap
         }
