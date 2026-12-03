@@ -234,6 +234,11 @@ if ($Base -notmatch '^https?://') { $Base = "https://$Base" }
 # ---------------------------------------------------------------------------
 # Preflight
 # ---------------------------------------------------------------------------
+# An earlier version of this script replaced the PATH of the window it ran in
+# (dropping System32, Tailscale, ...). Re-add the saved machine and user PATH so
+# a re-run in that same window works; duplicates are harmless.
+$env:PATH = $env:PATH + ";" + [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+
 Step "Preflight"
 
 # Windows check
@@ -308,7 +313,7 @@ function Install-Python {
         } finally {
             $ErrorActionPreference = $oldEap
         }
-        $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+        $env:PATH = $env:PATH + ";" + [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
         if (Find-Python) { return }
     }
     try {
@@ -325,7 +330,7 @@ function Install-Python {
     } catch {
         Warn "Could not install Python automatically: $_"
     }
-    $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+    $env:PATH = $env:PATH + ";" + [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
 }
 
 if (-not (Find-Python)) {
@@ -380,7 +385,7 @@ if ($SkipTailscale) {
         }
 
         # Refresh PATH for tailscale.exe
-        $env:PATH = [System.Environment]::GetEnvironmentVariable("PATH", "User") + ";" + [System.Environment]::GetEnvironmentVariable("PATH", "Machine")
+        $env:PATH = $env:PATH + ";" + [System.Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("PATH", "User")
         if (-not (Test-Command "tailscale")) {
             # Check common install locations
             $tsExe = "$env:ProgramFiles\Tailscale\Tailscale.exe"
@@ -473,7 +478,7 @@ if ($SkipOpencode -or $Update) {
             $userPath = [System.Environment]::GetEnvironmentVariable("PATH", "User")
             if ($userPath -notmatch [regex]::Escape($OC_BIN_DIR)) {
                 [System.Environment]::SetEnvironmentVariable("PATH", "$userPath;$OC_BIN_DIR", "User")
-                $env:PATH = "$userPath;$OC_BIN_DIR"
+                $env:PATH = "$env:PATH;$OC_BIN_DIR"   # append: never replace the session PATH
                 Ok "Added to PATH"
             }
         } catch {
