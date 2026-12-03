@@ -5,7 +5,7 @@ at the shared MTPLX model router on the host MacBook. There are two installers:
 
 | File | Platform |
 |---|---|
-| `mtplx-client-install.sh` | macOS / Linux |
+| `mtplx-client-install.sh` | macOS only (the script exits on other systems) |
 | `mtplx-client-install.ps1` | Windows |
 
 ## What you get
