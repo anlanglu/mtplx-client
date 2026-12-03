@@ -180,6 +180,50 @@ export default Plugin.define({
                 "Absolute paths to up to 16 reference images to edit. Provide when the task is to " +
                 "edit or remix existing pictures rather than a fresh generation.",
             },
+            style: {
+              type: "string",
+              description:
+                "Curated host style (implies model qwen). Read the live list " +
+                "with its use-when notes from GET /v1/capabilities -> styles " +
+                "and pick from the user's wording; omit to keep the model's " +
+                "own look. Current catalog: consistency — pixel-stable edits " +
+                "with reference_mode edit (keeps the picture aligned).",
+            },
+            style_strength: {
+              type: "number",
+              description: "Style strength 0-2; default is the style's own.",
+            },
+            negative_prompt: {
+              type: "string",
+              description: "qwen only: what to avoid, e.g. 'blurry, extra fingers'.",
+            },
+            steps: {
+              type: "integer",
+              description: "qwen only: sampler steps 1-64 (turbo default 8).",
+            },
+            memory_mode: {
+              type: "string",
+              enum: ["resident", "prefetch", "micro-fast", "micro"],
+              description:
+                "qwen only: host memory policy; default prefetch — leave it unless asked.",
+            },
+            reference_mode: {
+              type: "string",
+              enum: ["edit", "variation"],
+              description:
+                "qwen only, with references: edit = change what the prompt " +
+                "says (default); variation = re-imagine the image, amount " +
+                "set by strength.",
+            },
+            strength: {
+              type: "number",
+              description:
+                "qwen only, reference_mode variation: 0-1 how much to change.",
+            },
+            transparent: {
+              type: "boolean",
+              description: "qwen only: ask for an RGBA (transparent) PNG.",
+            },
             output_path: {
               type: "string",
               description:
@@ -233,7 +277,37 @@ export default Plugin.define({
           const modelLabel =
             body.model === "qwen" ? "Qwen Image 2.1 turbo" : "H3-Image";
           if (Number.isInteger(input.seed)) body.seed = input.seed;
+          const style = typeof input.style === "string" ? input.style.trim() : "";
+          if (style) body.style = style;
+          if (style && Number.isFinite(input.style_strength)) {
+            body.style_strength = Number(input.style_strength);
+          }
+          // Qwen-only generation options; the host 400s them on h3 jobs.
+          const qwenOnly = {
+            negative_prompt: (v) => typeof v === "string" && v.trim(),
+            steps: (v) => Number.isInteger(v) && v >= 1 && v <= 64,
+            memory_mode: (v) =>
+              ["resident", "prefetch", "micro-fast", "micro"].includes(v),
+            reference_mode: (v) => ["edit", "variation"].includes(v),
+            strength: (v) => typeof v === "number" && v >= 0 && v <= 1,
+            transparent: (v) => v === true,
+          };
+          const dropped = [];
+          for (const [field, ok] of Object.entries(qwenOnly)) {
+            const v = input[field];
+            if (v === undefined || v === null || v === "") continue;
+            if (body.model === "qwen" && ok(v)) body[field] = v;
+            else dropped.push(field);
+          }
           if (references.length) body.references = references;
+          const noteText = (extra) =>
+            [
+              extra,
+              ...dropped.map((f) => `${f} ignored (qwen-only, this ran on h3)`),
+            ]
+              .filter(Boolean)
+              .map((n) => ` Note: ${n}.`)
+              .join("");
 
           // 1. Submit the job.
           let job;
@@ -315,6 +389,14 @@ export default Plugin.define({
               (Array.isArray(status.notes) && status.notes.length
                 ? ` Note: ${status.notes.join("; ")}.`
                 : "") +
+              noteText(
+                style
+                  ? `style "${status.style || style}" applied` +
+                    (status.model === "qwen"
+                      ? ""
+                      : " ignored: this job ran on h3")
+                  : "",
+              ) +
               " Tell the user where it is. Do NOT open or read the image file unless " +
               "you know the current model accepts image input (many text-only " +
               "models reject it); to turn it into 3D, pass this path straight to " +
@@ -322,7 +404,8 @@ export default Plugin.define({
               "To refine this image, call generate_image again with " +
               "references=[this file] and a prompt describing only the change; " +
               "save to a new path so every version survives. " +
-              `Generated by ${status.model === "qwen" ? "Qwen Image 2.1 turbo" : "MiniMax H3-Image"} on the MTPLX host.`,
+              `Generated by ${status.model === "qwen" ? "Qwen Image 2.1 turbo" : "MiniMax H3-Image"} on the MTPLX host.` +
+              noteText(""),
           };
         },
       });
@@ -389,6 +472,137 @@ export default Plugin.define({
                 "belongs to another key.",
             };
           }
+        },
+      });
+
+      editor.add({
+        name: "upscale_image",
+        description:
+          "Upscale an image on the MTPLX host with Real-ESRGAN (MLX): 2x or " +
+          "4x, tiled so memory stays flat, alpha preserved. Takes a local " +
+          "file path, submits an upscale job, waits, and saves the result to " +
+          "a NEW file (the original is never modified). Typically tens of " +
+          "seconds to a few minutes plus any queue wait. Best on generated " +
+          "art and photos; it is not a substitute for re-generating at a " +
+          "higher resolution when detail matters.",
+        input: {
+          type: "object",
+          properties: {
+            image: {
+              type: "string",
+              description: "Absolute path of the PNG/JPEG image to upscale.",
+            },
+            scale: {
+              type: "integer",
+              enum: [2, 4],
+              description: "Upscale factor. Default 2.",
+            },
+            output_path: {
+              type: "string",
+              description:
+                "Optional path to store the PNG. Absolute, or relative to the " +
+                "home directory; ~ is expanded. A directory (or a path " +
+                "without .png) gets a generated file name inside it. " +
+                "Default: ~/.mtplx/h3-image-mlx/out.",
+            },
+          },
+          required: ["image"],
+          additionalProperties: false,
+        },
+        options: { codemode: false },
+        execute: async (input, context) => {
+          if (!installed) {
+            return {
+              content:
+                "Image generation is not configured: this plugin still holds the " +
+                "__MTPLX_BASE__/__MTPLX_KEY__ placeholders. Run the MTPLX client " +
+                "installer first.",
+            };
+          }
+          const srcPath = input.image
+            ? path.resolve(os.homedir(), String(input.image).replace(/^~/, os.homedir()))
+            : "";
+          if (!srcPath || !existsSync(srcPath)) {
+            return { content: `Image not found: ${srcPath || "(no path given)"}` };
+          }
+          const scale = input.scale === 4 ? 4 : 2;
+          let inlined;
+          try {
+            inlined = await inlineImage(srcPath);
+          } catch (e) {
+            return { content: String(e.message || e) };
+          }
+          const deadline = Date.now() + IMG_TIMEOUT_MS;
+          let job;
+          try {
+            const res = await request(`${IMG_API}/v1/jobs`, {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${KEY}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                operation: "upscale",
+                scale,
+                image_base64: inlined.data_base64,
+              }),
+              signal: context.signal,
+            });
+            job = await res.json();
+          } catch (e) {
+            return {
+              content:
+                `Could not submit the upscale job to the MTPLX host ` +
+                `(${IMG_API}): ${String(e).slice(0, 300)}.`,
+            };
+          }
+          if (job.error) {
+            return { content: `Upscale job refused: ${job.error.message || JSON.stringify(job.error)}` };
+          }
+          let status = job;
+          while (status.status === "queued" || status.status === "running") {
+            if (Date.now() > deadline) {
+              return {
+                content:
+                  `Upscale job ${job.job_id} is still ${status.status} after ` +
+                  `${IMG_TIMEOUT_MS / 3600000} h. Poll GET /image/v1/jobs/` +
+                  `${job.job_id} or cancel it with the cancel_image tool.`,
+              };
+            }
+            const pos = Number(status.position) || 0;
+            await context.progress({
+              status:
+                status.status === "running"
+                  ? `Upscaling ${scale}x…`
+                  : `Waiting for the upscaler (${pos === 0 ? "next in" : pos} in front of the queue)…`,
+            });
+            await new Promise((r) => setTimeout(r, status.status === "running" ? 5000 : 10000));
+            status = await request(`${IMG_API}/v1/jobs/${job.job_id}`).then((r) => r.json());
+          }
+          if (status.status !== "done") {
+            return {
+              content: `Upscale job ${job.job_id} ${status.status}: ${status.error || "no further detail"}.`,
+            };
+          }
+          const outPath = resolveOutput(
+            typeof input.output_path === "string" ? input.output_path.trim() : "",
+            IMG_OUT_DIR,
+            "upscaled",
+            "png",
+          );
+          await mkdir(path.dirname(outPath), { recursive: true });
+          const imgRes = await request(`${IMG_API}/v1/jobs/${job.job_id}/image`, {
+            headers: { Authorization: `Bearer ${KEY}` },
+            signal: context.signal,
+          });
+          await writeFile(outPath, Buffer.from(await imgRes.arrayBuffer()));
+          return {
+            content:
+              `Upscaled ${scale}x saved to ${outPath} from ${srcPath}. ` +
+              "The original is untouched. Tell the user where it is; do not " +
+              "open the image unless the current model accepts image input. " +
+              "Upscaled by Real-ESRGAN (MLX) on the MTPLX host.",
+          };
         },
       });
 
