@@ -356,6 +356,26 @@ if ($isAdmin) {
 }
 
 # ---------------------------------------------------------------------------
+# Find the real tailscale.exe. Calling it directly avoids PATH and .cmd-shim
+# problems (an old shim written with a BOM fails in cmd.exe with "The filename,
+# directory name, or volume label syntax is incorrect").
+function Resolve-Tailscale {
+    foreach ($d in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if ($d) {
+            $c = Join-Path (Join-Path $d "Tailscale") "tailscale.exe"
+            if (Test-Path $c) { return $c }
+        }
+    }
+    $cmd = Get-Command tailscale -CommandType Application -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -like "*.exe" } | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+# Remove the helper shim from earlier runs; it is not needed and may be broken.
+$oldShim = Join-Path (Join-Path (Join-Path $HOME_DIR ".opencode") "bin") "tailscale.cmd"
+if (Test-Path $oldShim) { Remove-Item $oldShim -Force -ErrorAction SilentlyContinue }
+
 # Step 1/5: Install Tailscale
 # ---------------------------------------------------------------------------
 if ($SkipTailscale) {
@@ -364,7 +384,7 @@ if ($SkipTailscale) {
 } else {
     Step "1/5  Install Tailscale"
 
-    if (Test-Command "tailscale") {
+    if (Resolve-Tailscale) {
         Ok "Tailscale CLI already installed"
     } else {
         Info "Installing Tailscale via winget..."
@@ -384,25 +404,10 @@ if ($SkipTailscale) {
             }
         }
 
-        # Refresh PATH for tailscale.exe
-        $env:PATH = $env:PATH + ";" + [System.Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("PATH", "User")
-        if (-not (Test-Command "tailscale")) {
-            # Check common install locations
-            $tsExe = "$env:ProgramFiles\Tailscale\Tailscale.exe"
-            if (Test-Path $tsExe) {
-                # Create a shim in a PATH location
-                $shimDir = Join-Path (Join-Path $HOME_DIR ".opencode") "bin"
-                if (-not (Test-Path $shimDir)) { New-Item -ItemType Directory -Path $shimDir -Force | Out-Null }
-                $shimPath = Join-Path $shimDir "tailscale.cmd"
-                @"
-@"$tsExe" %*
-"@ | Set-Content $shimPath -Encoding UTF8
-                $env:PATH = "$shimDir;$env:PATH"
-                Ok "Tailscale shim created at $shimPath"
-            } else {
-                Err "Tailscale installed but CLI not found. Try restarting your terminal."
-                exit 1
-            }
+        # winget may not refresh PATH; we call tailscale.exe by its full path anyway.
+        if (-not (Resolve-Tailscale)) {
+            Err "Tailscale installed but CLI not found. Try restarting your terminal."
+            exit 1
         }
         Ok "Tailscale CLI available"
     }
@@ -1671,26 +1676,30 @@ try {
 # ---------------------------------------------------------------------------
 Step "5/5  Log in to Tailscale"
 
-if (-not (Test-Command "tailscale")) {
-    # winget may place tailscale.exe in Program Files without refreshing PATH.
-    $tsExe = "$env:ProgramFiles\Tailscale\Tailscale.exe"
-    $shimDir = Join-Path (Join-Path $HOME_DIR ".opencode") "bin"
-    $shimPath = Join-Path $shimDir "tailscale.cmd"
-    if (Test-Path $tsExe) {
-        if (-not (Test-Path $shimDir)) { New-Item -ItemType Directory -Path $shimDir -Force | Out-Null }
-        Set-Content $shimPath "@`"$tsExe`" %*" -Encoding UTF8
-        $env:PATH = "$shimDir;$env:PATH"
-        Ok "Created tailscale shim"
-    } else {
-        Warn "tailscale CLI not found on PATH."
-        Info "Open the Tailscale app, then re-run this script — it is idempotent."
-        exit 0
+$script:TsExe = Resolve-Tailscale
+if (-not $script:TsExe) {
+    Warn "tailscale CLI not found."
+    Info "Open the Tailscale app, then re-run this script — it is idempotent."
+    exit 0
+}
+
+# Run tailscale.exe and return its combined output. Windows PowerShell 5.1
+# turns anything a native command writes to stderr into a terminating error
+# when $ErrorActionPreference is Stop, so relax it for the call.
+function Invoke-Tailscale {
+    param([string[]]$TsArgs)
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        return ((& $script:TsExe @TsArgs 2>&1 | ForEach-Object { "$_" }) -join "`n")
+    } finally {
+        $ErrorActionPreference = $old
     }
 }
 
 # 0 = logged in, 1 = logged out, 2 = daemon unreachable
 function Get-TailscaleState {
-    $out = (tailscale status 2>&1 | Out-String)
+    $out = Invoke-Tailscale @("status")
     if ($out -match "could not connect|no such file|connection refused|not running") { return 2 }
     if ($out -match "logged out") { return 1 }
     return 0
@@ -1701,7 +1710,7 @@ switch (Get-TailscaleState) {
         # logged out → run `tailscale up`, print the one-time URL, wait
         Info "Starting 'tailscale up' — this prints a one-time login URL."
         $tsUpLog = Join-Path $env:TEMP "mtplx-ts-up.log"
-        $proc = Start-Process -FilePath "tailscale" -ArgumentList "up", "--hostname=$Hostname" -NoNewWindow -PassThru -RedirectStandardOutput $tsUpLog
+        $proc = Start-Process -FilePath $script:TsExe -ArgumentList "up", "--hostname=$Hostname" -NoNewWindow -PassThru -RedirectStandardOutput $tsUpLog
         $url = ""
         for ($i = 0; $i -lt 30; $i++) {
             if (Test-Path $tsUpLog) {
@@ -1727,7 +1736,7 @@ switch (Get-TailscaleState) {
         Info "Waiting for you to complete the login (up to ~10 minutes)…"
         $logged = 0
         for ($i = 0; $i -lt 300; $i++) {
-            $check = tailscale status 2>&1 | Out-String
+            $check = Invoke-Tailscale @("status")
             if ($check -notmatch "logged out" -and $check -notmatch "NeedsLogin") {
                 $logged = 1
                 break
@@ -1738,7 +1747,7 @@ switch (Get-TailscaleState) {
         Remove-Item $tsUpLog -ErrorAction SilentlyContinue
         if ($logged) {
             Ok "Tailscale is logged in. This machine is on the tailnet."
-            tailscale status 2>&1 | ForEach-Object { "    $_" }
+            (Invoke-Tailscale @("status")) -split "`n" | ForEach-Object { "    $_" }
         } else {
             Warn "Not logged in yet. Complete the login, then re-run this script"
             Warn "(everything else is already installed, so it will just verify)."
