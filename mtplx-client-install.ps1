@@ -1857,12 +1857,30 @@ if ($NoVerify) {
                 Ok "OpenCode sees $($mtplxModels.Count) MTPLX model(s):"
                 $mtplxModels | ForEach-Object { "    - $_" }
             } else {
+                # An old OpenCode does not read this config format. Only current
+                # versions are supported, so upgrade it and look again.
                 Warn "OpenCode does not list any MTPLX models (OpenCode $ocVer)."
-                Warn "  Output of 'opencode models':"
-                Warn "  $ocModels"
-                Warn "  -> If OpenCode is an old version it may not read this config format;"
-                Warn "     run 'opencode upgrade' (or reinstall it) and re-run this script."
-                Warn "  -> Otherwise check $OC_CONFIG_FILE for a config error."
+                Info "Upgrading OpenCode (opencode upgrade)..."
+                $oldEap = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"   # upgrade writes progress to stderr
+                try {
+                    $upOut = (& $ocExe upgrade 2>&1 | ForEach-Object { "$_" }) -join "`n"
+                    $ocVer2 = (& $ocExe --version 2>&1 | Out-String).Trim()
+                    $ocModels2 = (& $ocExe models 2>&1 | Out-String)
+                } finally {
+                    $ErrorActionPreference = $oldEap
+                }
+                $mtplxModels2 = @($ocModels2 -split "`r?`n" | Where-Object { $_ -match '^mtplx' })
+                if ($mtplxModels2.Count -gt 0) {
+                    Ok "Upgraded OpenCode ($ocVer -> $ocVer2). It now sees $($mtplxModels2.Count) MTPLX model(s):"
+                    $mtplxModels2 | ForEach-Object { "    - $_" }
+                } else {
+                    Warn "Still no MTPLX models after the upgrade (OpenCode $ocVer2)."
+                    Warn "  'opencode upgrade' said: $upOut"
+                    Warn "  'opencode models' said: $ocModels2"
+                    Warn "  -> Check $OC_CONFIG_FILE for a config error, or reinstall OpenCode from"
+                    Warn "     https://opencode.ai and re-run this script."
+                }
             }
         } catch {
             Warn "Could not run 'opencode models': $_"
