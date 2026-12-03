@@ -439,7 +439,7 @@ function Get-SemVer {
 # put opencode.exe in $OC_BIN_DIR. Sets $script:OcZipOk (not a return value:
 # Info/Ok write to the output stream and would mix into one).
 function Install-OpenCodeZip {
-    param([string]$Tag)
+    param([string]$Tag, [string]$Dest = $OC_BIN)
     $script:OcZipOk = $false
     $ProgressPreference = "SilentlyContinue"   # PS 5.1's progress bar slows Invoke-WebRequest to a crawl
     Info "Downloading OpenCode for Windows..."
@@ -464,8 +464,9 @@ function Install-OpenCodeZip {
         Invoke-WebRequest -Uri $downloadUrl -OutFile $tempZip -UseBasicParsing
         Ok "Downloaded ($([math]::Round((Get-Item $tempZip).Length / 1MB, 1)) MB)"
 
-        if (-not (Test-Path $OC_BIN_DIR)) {
-            New-Item -ItemType Directory -Path $OC_BIN_DIR -Force | Out-Null
+        $destDir = Split-Path $Dest -Parent
+        if (-not (Test-Path $destDir)) {
+            New-Item -ItemType Directory -Path $destDir -Force | Out-Null
         }
 
         $extractDir = Join-Path $env:TEMP "opencode-extract"
@@ -479,22 +480,25 @@ function Install-OpenCodeZip {
             Err "No opencode.exe found in downloaded zip"
             return
         }
-        Copy-Item $exeFiles[0].FullName $OC_BIN -Force
-        Ok "Extracted to $OC_BIN"
+        Copy-Item $exeFiles[0].FullName $Dest -Force
+        Ok "Extracted to $Dest"
 
         Remove-Item $tempZip -Force -ErrorAction SilentlyContinue
         Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
 
-        # Add to user PATH if not already there
-        $userPath = [System.Environment]::GetEnvironmentVariable("PATH", "User")
-        if ($userPath -notmatch [regex]::Escape($OC_BIN_DIR)) {
-            [System.Environment]::SetEnvironmentVariable("PATH", "$userPath;$OC_BIN_DIR", "User")
-            $env:PATH = "$env:PATH;$OC_BIN_DIR"   # append: never replace the session PATH
-            Ok "Added to PATH"
+        # Add to user PATH if not already there (only for the copy we manage)
+        if ($Dest -eq $OC_BIN) {
+            $userPath = [System.Environment]::GetEnvironmentVariable("PATH", "User")
+            if ($userPath -notmatch [regex]::Escape($OC_BIN_DIR)) {
+                [System.Environment]::SetEnvironmentVariable("PATH", "$userPath;$OC_BIN_DIR", "User")
+                $env:PATH = "$env:PATH;$OC_BIN_DIR"   # append: never replace the session PATH
+                Ok "Added to PATH"
+            }
         }
         $script:OcZipOk = $true
     } catch {
         Err "Failed to download/install OpenCode: $_"
+        Err "If OpenCode is open in another window, close it and re-run this script."
     }
 }
 
@@ -553,6 +557,18 @@ function Update-OpenCode {
         $moved = $after -and (($want -and $after -ge $want) -or (-not $want -and $have -and $after -gt $have))
         if ($moved) { Ok "OpenCode at $exe is now $after"; continue }
         Warn "'opencode upgrade' left $exe at $after. It said: $upOut"
+        # A plain .exe (not an npm/winget shim) that upgrade cannot manage, e.g.
+        # "installation method not found": replace that very file from the zip.
+        if ($Tag -and $exe -like "*.exe") {
+            Info "Replacing $exe in place with $Tag from the release zip..."
+            Install-OpenCodeZip -Tag $Tag -Dest $exe
+            if ($script:OcZipOk) {
+                $after = Get-SemVer ((& $exe --version 2>&1 | Out-String))
+                if ($after) { Ok "OpenCode at $exe is now $after" }
+            } else {
+                Warn "Could not replace $exe. Install OpenCode $Tag from https://opencode.ai/v2/docs and re-run this script."
+            }
+        }
     }
 
     # Which one does a new terminal run? Say so if it is still old.
