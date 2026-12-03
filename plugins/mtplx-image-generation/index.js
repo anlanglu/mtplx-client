@@ -905,13 +905,36 @@ export default Plugin.define({
           });
           await writeFile(outPath, Buffer.from(await vidRes.arrayBuffer()));
 
+          // Companion first-frame PNG (host-extracted): a still a vision
+          // model can check the clip with, instead of the whole MP4.
+          let framePath = "";
+          if (status.frame) {
+            const cand = outPath.replace(/\.mp4$/i, "") + "-frame.png";
+            try {
+              const fRes = await fetch(
+                `${VID_API}/v1/jobs/${job.job_id}/frame`,
+                { headers: { Authorization: `Bearer ${KEY}` }, signal: context.signal },
+              );
+              if (fRes.ok) {
+                await writeFile(cand, Buffer.from(await fRes.arrayBuffer()));
+                framePath = cand;
+              }
+            } catch {
+              /* frame is a convenience copy; the MP4 is the result */
+            }
+          }
+
           return {
             content:
               `Video saved to ${outPath} (${status.duration || 5}s, ` +
               `${status.canvas || "16x9"}` +
               `${Number.isInteger(status.seed) ? `, seed ${status.seed}` : ""}). ` +
-              "Tell the user where the video is; do not try to read it as text. " +
-              "Powered by MiniMax-H3-Video.",
+              (framePath
+                ? `First frame also saved to ${framePath} — read or attach ` +
+                  "that PNG (not the MP4) if you need to look at the clip. "
+                : "") +
+              "Tell the user where the video is; do not try to read the MP4 " +
+              "as text. Powered by MiniMax-H3-Video.",
           };
         },
       });
