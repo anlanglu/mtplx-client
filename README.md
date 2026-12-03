@@ -39,7 +39,8 @@ models) until the real footprint has been validated by manual test.
 
 The installer also sets up **image and video generation with MiniMax
 H3-Image / H3-Video** via an OpenCode plugin that registers a
-`generate_image` and a `generate_video` tool — but the models run **on the
+`generate_image`, a `cancel_image` and a `generate_video` tool — but the
+models run **on the
 host MacBook**, not on your machine. The plugin submits a job to the host's
 image/video service over Tailscale, shows your queue position while you
 wait, and saves the finished PNG to `~/.mtplx/h3-image-mlx/out/` (or the
@@ -49,6 +50,12 @@ the tool accepts an output path). A 1024×1024 image takes roughly 20–30 s
 on the host plus any queue wait; **a 5-second video clip takes roughly
 2.2–2.5 hours**, so only ask for one when you really want it (and keep the
 session open, or re-check later with the job id shown in the tool output).
+Every image job gets a seed — yours, or a random one the host reports back —
+so you can ask the agent to reproduce or tweak a finished image; ask it to
+"refine" a result and it will edit the saved PNG directly with a follow-up
+call instead of rolling a fresh image. `cancel_image` stops a queued or
+running image job when the id shows up in a timeout message and you no
+longer want to wait.
 Jobs are serialised on a single host-side lock, so heavy traffic just means
 a longer queue, and you need no local model, disk, or Apple Silicon. This
 works the same on Windows. `generate_image` can take one or more local

@@ -10,7 +10,8 @@
       1. Installs Tailscale            (winget install --id Tailscale.Tailscale)
       2. Installs OpenCode             (standalone Windows zip to ~/.opencode/bin)
       3. Installs both plugins: mtplx-session-headers (routing fixes) and
-         mtplx-image-generation (`generate_image` and `generate_video` tools
+         mtplx-image-generation (`generate_image`, `cancel_image` and
+         `generate_video` tools
          that call the host's media job services — nothing model-related is
          installed here)
       4. Writes ~/.config/opencode/opencode.jsonc so all six MTPLX providers
@@ -402,7 +403,8 @@ if ($SkipOpencode -or $Update) {
 # Step 3/5: Install MTPLX plugins
 #
 #   • mtplx-session-headers  (routing fixes)
-#   • mtplx-image-generation (generate_image + generate_video via the host's
+#   • mtplx-image-generation (generate_image + cancel_image + generate_video
+#     via the host's
 #     job services)
 #
 # Both talk to the host over Tailscale, so a cheap Windows box works fine:
@@ -626,6 +628,14 @@ const jobStatus = async (api, jobId, signal) =>
     })
   ).json();
 
+// Ask the host to stop a queued or running job; returns the updated job.
+const cancelJob = async (api, jobId, signal) =>
+  request(`${api}/v1/jobs/${jobId}/cancel`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${KEY}` },
+    signal,
+  }).then((r) => r.json());
+
 // Read a local image and inline it as base64 for the host service;
 // returns { name, data_base64 }.
 const inlineImage = async (filePath) => {
@@ -663,7 +673,14 @@ export default Plugin.define({
           "Generate or edit an image with MiniMax H3-Image, generated on the " +
           "MTPLX host over the tailnet. Text-to-image, or image editing when " +
           "reference images are given. Takes roughly 30-120s per 1024x1024 " +
-          "image (longer if the queue is busy) and returns the path of the saved PNG.",
+          "image (longer if the queue is busy) and returns the path of the " +
+          "saved PNG with its seed and size. To refine an image: generate, " +
+          "look at the file if your model accepts image input, then call " +
+          "again with references=[that file] and a prompt describing only " +
+          "the change. Every call writes a new file — keep each version, " +
+          "never overwrite the source image. Pass a result's seed back in " +
+          "to reproduce that image exactly, or change one parameter at a " +
+          "time to compare versions.",
         input: {
           type: "object",
           properties: {
@@ -683,7 +700,10 @@ export default Plugin.define({
             },
             seed: {
               type: "integer",
-              description: "Optional seed for reproducible output.",
+              description:
+                "Optional seed for reproducible output. The host picks a " +
+                "random one when omitted and reports it in the result, so " +
+                "any image can be reproduced later.",
             },
             references: {
               type: "array",
@@ -772,7 +792,8 @@ export default Plugin.define({
                 content:
                   `Job ${job.job_id} is still ${status.status} after ` +
                   `${IMG_TIMEOUT_MS / 60000} minutes; check back with ` +
-                  `GET ${IMG_API}/v1/jobs/${job.job_id}.`,
+                  `GET ${IMG_API}/v1/jobs/${job.job_id}, or stop it with the ` +
+                  `cancel_image tool using job id ${job.job_id}.`,
               };
             }
             const pos =
@@ -787,6 +808,13 @@ export default Plugin.define({
             status = await jobStatus(IMG_API, job.job_id, context.signal);
           }
 
+          if (status.status === "cancelled") {
+            return {
+              content:
+                `Image job ${job.job_id} was cancelled — it no longer holds a ` +
+                "slot in the queue. Resubmit if you still need the image.",
+            };
+          }
           if (status.status !== "done") {
             return {
               content: `Image job ${job.job_id} ${status.status}: ${status.error || "no further detail"}.`,
@@ -810,13 +838,84 @@ export default Plugin.define({
           return {
             content:
               `Image saved to ${outPath} (${status.width}x${status.height}` +
-              `${Number.isInteger(status.seed) ? `, seed ${status.seed}` : ""}). ` +
-              "Tell the user where it is. Do NOT open or read the image file unless " +
+              `${Number.isInteger(status.seed) ? `, seed ${status.seed}` : ""}).` +
+              (Array.isArray(status.notes) && status.notes.length
+                ? ` Note: ${status.notes.join("; ")}.`
+                : "") +
+              " Tell the user where it is. Do NOT open or read the image file unless " +
               "you know the current model accepts image input (many text-only " +
               "models reject it); to turn it into 3D, pass this path straight to " +
               "generate_3d, which needs no vision. " +
+              "To refine this image, call generate_image again with " +
+              "references=[this file] and a prompt describing only the change; " +
+              "save to a new path so every version survives. " +
               "Powered by MiniMax-H3-Image.",
           };
+        },
+      });
+
+      editor.add({
+        name: "cancel_image",
+        description:
+          "Cancel a queued or running MTPLX image job by its id (the id in " +
+          "generate_image's progress messages and timeout output). A queued " +
+          "job is dropped from the queue; a running job is stopped as soon as " +
+          "its current step ends, freeing the GPU for whoever is next. Only " +
+          "jobs started with the same key can be cancelled; if the id belongs " +
+          "to another key, ask the user for the key that created it.",
+        input: {
+          type: "object",
+          properties: {
+            job_id: {
+              type: "string",
+              description:
+                "Id of the image job to cancel, e.g. from a generate_image " +
+                "timeout message like 'Job <id> is still queued...'.",
+            },
+          },
+          required: ["job_id"],
+          additionalProperties: false,
+        },
+        options: { codemode: false },
+        execute: async (input, context) => {
+          if (!installed) {
+            return {
+              content:
+                "Image generation is not configured: this plugin still holds the " +
+                "__MTPLX_BASE__/__MTPLX_KEY__ placeholders. Run the MTPLX client " +
+                "installer first.",
+            };
+          }
+          const jobId = String(input.job_id || "").trim();
+          if (!jobId) {
+            return { content: "Provide the image job id to cancel." };
+          }
+          try {
+            const job = await cancelJob(IMG_API, jobId, context.signal);
+            if (job.status === "cancelled") {
+              return {
+                content:
+                  `Image job ${jobId} is cancelled and no longer holds a ` +
+                  "queue slot.",
+              };
+            }
+            return {
+              content:
+                `Image job ${jobId} was not cancellable (status: ` +
+                `${job.status}).` +
+                (job.status === "done"
+                  ? " It already finished; its image is still downloadable."
+                  : " It may already have finished or stopped."),
+            };
+          } catch (e) {
+            return {
+              content:
+                `Could not cancel image job ${jobId}: ` +
+                `${String(e.message || e).slice(0, 300)}. The id may be wrong, ` +
+                "the job may predate the host's cancel support, or the job " +
+                "belongs to another key.",
+            };
+          }
         },
       });
 
