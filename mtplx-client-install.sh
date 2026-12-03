@@ -1549,8 +1549,8 @@ else
     err "  → is this machine in the same tailnet?"
   fi
 
-  say "  GET $BASE/mtplx-27b/v1/models   (with your key)"
-  if models="$(curl -fsS -m 20 -H "Authorization: Bearer $KEY" "$BASE/mtplx-27b/v1/models" 2>&1)"; then
+  say "  GET $BASE/v1/models   (with your key)"
+  if models="$(curl -fsS -m 20 -H "Authorization: Bearer $KEY" "$BASE/v1/models" 2>&1)"; then
     ok "key accepted — model list:"
     printf '%s' "$models" | python3 -c 'import sys,json
 try:
@@ -1558,7 +1558,7 @@ try:
     for m in d.get("data",[]): print("    - "+m.get("id","?"))
 except Exception: print("    "+models[:200])'
   else
-    err "the router rejected the key (or the 27B path is down)."
+    err "the router rejected the key (or the host is down)."
     err "  → check the key; the host revokes with './mtplx-router.sh key rm <name>'."
   fi
 
