@@ -601,6 +601,106 @@ const cancelJob = async (api, jobId, signal) =>
     signal,
   }).then((r) => r.json());
 
+// Opt-in prompt enhancer (Phase "optional" of the host plan): a short
+// rewrite through the ROUTER with the user's own key (so memory scheduling
+// and usage logging keep working), tagged with x-mtplx-purpose so the stats
+// page keeps it out of human request counts. It prefers the model the
+// conversation itself is on — already loaded, so no eviction and the fastest
+// answer — and falls back to the 9B. Any failure, refusal, runaway thinking
+// or slowness (cold model) falls back silently to the original prompt.
+const ENHANCE_TIMEOUT_MS = 25000;
+const ENHANCE_SYSTEM =
+  "You prepare prompts for a text-to-image model. Rewrite the request " +
+  "below as ONE richly detailed English prompt (2-3 sentences): subject, " +
+  "art style, lighting, composition, mood. Keep every part of the user's " +
+  "intent, keep any text to render verbatim in quotes, invent nothing " +
+  "new. Reply with the rewritten prompt only.";
+const ENHANCE_SYSTEM_EDIT =
+  "You prepare instructions for an image-editing model that receives the " +
+  "request together with one or more reference images. Rewrite the request " +
+  "below as ONE precise English instruction (1-2 sentences) saying exactly " +
+  "what to change and what must stay untouched. Keep any text to render " +
+  "verbatim in quotes. Reply with the rewritten instruction only.";
+
+// The router's model table (ids get renamed between releases) is fetched
+// once and cached; entries carry the provider prefix the request needs.
+let routerModels = null;
+const routerModelTable = async (signal) => {
+  if (routerModels) return routerModels;
+  try {
+    const res = await fetch(`${BASE}/router/models`, { signal });
+    routerModels = (await res.json()).providers || [];
+  } catch {
+    /* stays null: retried next call; fallthrough paths below still work */
+  }
+  return routerModels;
+};
+
+// If a whole enhance attempt fails (cold host, runaway thinking, offline),
+// back off for ten minutes instead of burning ENHANCE_TIMEOUT_MS per call.
+// (No timers available in this runtime; the check runs at call time.)
+let enhanceDisabledUntil = 0;
+
+const enhancePrompt = async (prompt, signal, edit = false, sessionModel = "") => {
+  if (Date.now() < enhanceDisabledUntil) return "";
+  try {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), ENHANCE_TIMEOUT_MS);
+    const both = AbortSignal.any
+      ? AbortSignal.any([signal, ctl.signal].filter(Boolean))
+      : signal || ctl.signal;
+    try {
+      const table = (await routerModelTable(both)) || [];
+      // Prefer the conversation's own model when it lives on this router
+      // (resident, no memory shuffle), then the 9B (which fits beside an
+      // image job's lease). Anything else on this machine is not asked.
+      const wanted = table.find((p) => p.id === sessionModel) ||
+        table.find((p) => p.prefix === "mtplx" && /9b/i.test(p.id)) ||
+        { prefix: "mtplx", id: "mtplx-qwen35-9b-optimized-speed" };
+      const res = await fetch(`${BASE}/${wanted.prefix}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${KEY}`,
+          "Content-Type": "application/json",
+          "x-mtplx-purpose": "enhance_prompt",
+        },
+        body: JSON.stringify({
+          model: wanted.id,
+          messages: [
+            {
+              role: "user",
+              content: `${edit ? ENHANCE_SYSTEM_EDIT : ENHANCE_SYSTEM}\n\n${prompt}`,
+            },
+          ],
+          // Generous: some router models emit thinking first and the answer
+          // after it. Well-behaved models stop early at no extra cost; a
+          // runaway thinker just hits the cap and we fall back.
+          max_tokens: 1500,
+          temperature: 0.3,
+          stream: false,
+        }),
+        signal: both,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = String(
+        (await res.json())?.choices?.[0]?.message?.content || "",
+      ).trim();
+      // A refusal or an echoed instruction is worse than the original.
+      if (text.length > 8 && text.length < 2000) return text;
+      // Empty content (e.g. all budget spent thinking) will repeat: back off.
+      throw new Error("empty rewrite");
+    } catch (err) {
+      // The user cancelling the tool call is not the host's fault.
+      if (!signal?.aborted) enhanceDisabledUntil = Date.now() + 10 * 60 * 1000;
+      return "";
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return "";
+  }
+};
+
 // Read a local image and inline it as base64 for the host service;
 // returns { name, data_base64 }.
 const inlineImage = async (filePath) => {
@@ -733,6 +833,15 @@ export default Plugin.define({
               type: "boolean",
               description: "qwen only: ask for an RGBA (transparent) PNG.",
             },
+            enhance_prompt: {
+              type: "boolean",
+              description:
+                "Off by default. Let a host chat model rewrite the prompt into " +
+                "a richer one before rendering — good for short or vague " +
+                "requests; quoted text is kept verbatim. Uses the model your " +
+                "conversation is on (instant when warm); falls back silently " +
+                "to the original prompt when it is cold, busy or refused.",
+            },
             output_path: {
               type: "string",
               description:
@@ -812,9 +921,37 @@ export default Plugin.define({
             else dropped.push(field);
           }
           if (references.length) body.references = references;
+
+          // Opt-in prompt enhancement (9B via the router, user's key). Any
+          // failure or slowness falls back silently to the original prompt.
+          let enhanceNote = "";
+          if (input.enhance_prompt === true) {
+            await context.progress({ status: "Enhancing the prompt…" });
+            const sessionModel =
+              context.extra?.model?.api?.id ||
+              context.extra?.model?.id ||
+              context.model?.id ||
+              context.model?.modelID ||
+              "";
+            const enhanced = await enhancePrompt(
+              String(input.prompt),
+              context.signal,
+              references.length > 0,
+              sessionModel,
+            );
+            if (enhanced) {
+              body.prompt = enhanced;
+              const short = enhanced.length > 160 ? enhanced.slice(0, 157) + "…" : enhanced;
+              enhanceNote = `prompt enhanced before rendering: "${short}"`;
+            } else {
+              enhanceNote = "prompt enhancer unavailable or slow; used the original prompt";
+            }
+          }
+
           const noteText = (extra) =>
             [
               extra,
+              enhanceNote,
               ...dropped.map((f) => `${f} ignored (qwen-only, this ran on h3)`),
             ]
               .filter(Boolean)
@@ -1455,6 +1592,7 @@ export default Plugin.define({
     });
   },
 });
+
 MTPLX_IMG_INDEX
 
   cat > "$IMAGE_PLUGIN_DIR/package.json" <<'MTPLX_IMG_PKG'
