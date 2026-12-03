@@ -244,12 +244,14 @@ if ($os -notmatch "Windows") {
 }
 Ok "Windows detected"
 
-# Need curl (or at least Invoke-WebRequest) and python3
-if (-not (Test-Command "curl.exe")) {
-    Err "curl.exe is required (it ships with Windows 10 version 1803 and later). Install it or update Windows."
-    exit 1
+# Web requests use PowerShell's own Invoke-WebRequest, so nothing extra (curl.exe,
+# which not every machine has on PATH) is needed. Throws on any non-2xx answer.
+function Get-Url($url, $headers) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $p = @{ Uri = $url; UseBasicParsing = $true; TimeoutSec = 20 }
+    if ($headers) { $p.Headers = $headers }
+    return [string](Invoke-WebRequest @p).Content
 }
-Ok "curl available"
 
 # Python 3 merges the OpenCode config. On Windows "python3" is often only
 # Microsoft's Store shortcut: it is on PATH but prints "Python was not found"
@@ -1754,7 +1756,7 @@ if ($NoVerify) {
     # Check Tailscale connectivity
     Info "Checking Tailscale connectivity..."
     try {
-        $health = curl.exe -fsS -m 15 "${Base}/health" 2>&1
+        $health = Get-Url "${Base}/health"
         if ($health) {
             Ok "Tailscale connectivity OK (health endpoint reachable)"
         } else {
@@ -1762,13 +1764,13 @@ if ($NoVerify) {
         }
     } catch {
         Err "Cannot reach $Base/health — check Tailscale connection"
-        Err $_
+        Err "  ($($_.Exception.Message))"
     }
 
     # Check model endpoint with key (Authorization: Bearer, matching macOS script)
     Info "Checking model endpoint with API key..."
     try {
-        $models = curl.exe -fsS -m 20 -H "Authorization: Bearer ${Key}" "${Base}/v1/models" 2>&1
+        $models = Get-Url "${Base}/v1/models" @{ Authorization = "Bearer ${Key}" }
         if ($models -match "mtplx-27b" -or $models -match "data") {
             Ok "key accepted — model list:"
             try {
@@ -1786,7 +1788,7 @@ if ($NoVerify) {
 
     Info "Checking the host-side image job service..."
     try {
-        $imgHealth = curl.exe -fsS -m 15 "${Base}/image/health" 2>&1
+        $imgHealth = Get-Url "${Base}/image/health"
         if ($imgHealth) {
             Ok "image service reachable: $imgHealth"
         } else {
@@ -1800,7 +1802,7 @@ if ($NoVerify) {
 
     Info "Checking the host-side video job service..."
     try {
-        $vidHealth = curl.exe -fsS -m 15 "${Base}/video/health" 2>&1
+        $vidHealth = Get-Url "${Base}/video/health"
         if ($vidHealth) {
             Ok "video service reachable: $vidHealth"
         } else {
