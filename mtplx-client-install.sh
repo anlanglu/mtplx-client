@@ -15,7 +15,7 @@
 #      `generate_video` tools
 #      that call the host's media job services — nothing model-related is
 #      installed on this machine)
-#   4. Writes ~/.config/opencode/opencode.jsonc so all six MTPLX providers
+#   4. Writes ~/.config/opencode/opencode.jsonc so the MTPLX providers your key can use
 #      point at the host's Tailscale URL with your personal API key
 #   5. Logs Tailscale in (prints a URL you click exactly once)
 #   6. Verifies the connection to the host
@@ -1339,6 +1339,25 @@ for prefix, name, mid_key, display_key in [
         continue  # host hasn't published this model yet
     provs[prefix] = (name, p[mid_key], display_key)
 
+# Only offer the models this key may actually use. The router's /v1/models answers
+# with exactly those (admin sees all; deprecated and restricted models are hidden
+# from keys without the class). If the question fails (older host, network), keep
+# every published model rather than writing an empty config.
+def allowed_ids():
+    try:
+        req = urllib.request.Request(f"{base}/v1/models", headers={"Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read()).get("data") or []
+        return {m.get("id") for m in data if m.get("id")} or None
+    except Exception:
+        return None
+
+_allowed = allowed_ids()
+if _allowed is not None:
+    _only = {pid: v for pid, v in provs.items() if v[1] in _allowed}
+    if _only:
+        provs = _only
+
 # Context window per provider, matching the host's CONTEXT_WINDOW in
 # model-config/*.conf (sized from the 2026-12-02 memory/quality benchmark).
 CONTEXT = {
@@ -1380,15 +1399,27 @@ cfg = {} if fresh else (load() or {})
 providers = cfg.get("providers", {})
 for pid, (name, mid, display) in provs.items():
     providers[pid] = provider(pid, name, mid, display)
+# Drop MTPLX providers this key can no longer use (an earlier install may have
+# written them); anything that is not one of ours is left alone.
+for pid in [p for p in providers if p in CONTEXT and p not in provs]:
+    del providers[pid]
 cfg["providers"] = providers
 
 cfg.setdefault("$schema", "https://opencode.ai/config.json")
-cfg["model"] = "mtplx-27b/mtplx-qwen38-27b-optimized-speed"
+# Default model: Flash-Next when the key may use it, otherwise the first of the
+# others that it may. Subagents prefer the small 9B for speed.
+PREFERRED = ["mtplx-flashnext", "mtplx", "mtplx-inkling", "mtplx-sushi", "mtplx-35b", "mtplx-27b"]
+_default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
+if _default:
+    cfg["model"] = f"{_default}/{provs[_default][1]}"
+_sub = "mtplx" if "mtplx" in provs else _default
 cfg["compaction"] = {"auto": True, "buffer": "25%"}
-cfg["agents"] = {
-    "general": {"mode": "subagent", "model": "mtplx/mtplx-qwen35-9b-optimized-speed"},
-    "explore": {"mode": "subagent", "model": "mtplx/mtplx-qwen35-9b-optimized-speed"},
-}
+if _sub:
+    _sub_model = f"{_sub}/{provs[_sub][1]}"
+    cfg["agents"] = {
+        "general": {"mode": "subagent", "model": _sub_model},
+        "explore": {"mode": "subagent", "model": _sub_model},
+    }
 plugins = cfg.get("plugins", [])
 if plugin_path not in plugins:
     plugins.append(plugin_path)
@@ -1588,7 +1619,7 @@ say ""
 say "All done. Next:"
 say "  1. Open a new terminal (so OpenCode is on PATH), then in any project:"
 say "         opencode"
-say "  2. It starts on MTPLX 27B by default; switch with /models, subagents run on 9B."
+say "  2. It starts on MTPLX Flash-Next (or the first model your key allows); switch with /models, subagents run on 9B."
 say "  3. You can also ask it to generate an image (generate_image, ~1 min) or"
 say "     a 5-second clip (generate_video, ~2.5 h on the host — confirm before"
 say "     firing one; the tool waits and saves the MP4 locally)."
