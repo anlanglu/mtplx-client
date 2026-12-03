@@ -802,10 +802,13 @@ export default Plugin.define({
             transparent: (v) => v === true,
           };
           const dropped = [];
+          // A style implies the qwen model server-side, so qwen-only
+          // fields belong with it even if model was left at h3.
+          const qwenJob = body.model === "qwen" || !!style;
           for (const [field, ok] of Object.entries(qwenOnly)) {
             const v = input[field];
             if (v === undefined || v === null || v === "") continue;
-            if (body.model === "qwen" && ok(v)) body[field] = v;
+            if (qwenJob && ok(v)) body[field] = v;
             else dropped.push(field);
           }
           if (references.length) body.references = references;
@@ -900,10 +903,10 @@ export default Plugin.define({
                 : "") +
               noteText(
                 style
-                  ? `style "${status.style || style}" applied` +
+                  ? `style "${status.style || style}" applied on ` +
                     (status.model === "qwen"
-                      ? ""
-                      : " ignored: this job ran on h3")
+                      ? "Qwen Image 2.1 turbo"
+                      : "this job's model")
                   : "",
               ) +
               " Tell the user where it is. Do NOT open or read the image file unless " +
