@@ -1573,15 +1573,92 @@ def provider(pid, name, mid, display):
     }
 
 
+# Older OpenCode versions read a different config format (provider / npm /
+# options / plugin / agent). The installer writes the current format first, asks
+# OpenCode which models it lists, and re-runs this with MTPLX_SCHEMA=legacy if
+# the answer is "none".
+legacy = os.environ.get("MTPLX_SCHEMA") == "legacy"
+
+from pathlib import Path
+
+
+def as_uri(p):
+    return Path(p).as_uri()
+
+
+def provider_legacy(pid, name, mid, display):
+    return {
+        "npm": "@ai-sdk/openai-compatible",
+        "name": name,
+        "options": {
+            "baseURL": f"{base}/{pid}/v1",
+            "apiKey": key,
+            "timeout": False,
+            "chunkTimeout": 900000,
+            "headers": {"x-mtplx-client": "opencode"},
+        },
+        "models": {
+            mid: {
+                "name": display,
+                "attachment": True,
+                "reasoning": True,
+                "tool_call": True,
+                "temperature": True,
+                "interleaved": {"field": "reasoning_content"},
+                "modalities": {"input": ["text", "image"], "output": ["text"]},
+                "limit": {"context": CONTEXT.get(pid, 65536), "output": 16384},
+            }
+        },
+    }
+
+
 cfg = {} if fresh else (load() or {})
-providers = cfg.get("providers", {})
+if not isinstance(cfg, dict):
+    cfg = {}
+PK = "provider" if legacy else "providers"
+build = provider_legacy if legacy else provider
+legacy_plugins = None
+if legacy:
+    # An old, strict OpenCode may reject the new key names; drop them (the old
+    # file is backed up by the installer).
+    cfg.pop("providers", None)
+    cfg.pop("agents", None)
+    legacy_plugins = cfg.pop("plugins", None)
+if not legacy:
+    # Remove what a legacy-format run left behind (ours only), so nothing is
+    # defined or loaded twice.
+    _lp = cfg.get("provider")
+    if isinstance(_lp, dict):
+        for _id in [i for i in _lp if i in CONTEXT]:
+            del _lp[_id]
+        if not _lp:
+            cfg.pop("provider")
+    _lpl = cfg.get("plugin")
+    if isinstance(_lpl, list):
+        _ours = {plugin_path, image_plugin_path, as_uri(plugin_path), as_uri(image_plugin_path)}
+        _lpl = [x for x in _lpl if x not in _ours]
+        if _lpl:
+            cfg["plugin"] = _lpl
+        else:
+            cfg.pop("plugin")
+    _la = cfg.get("agent")
+    if isinstance(_la, dict):
+        for _n in ("general", "explore"):
+            _e = _la.get(_n)
+            if isinstance(_e, dict) and str(_e.get("model", "")).startswith("mtplx"):
+                del _la[_n]
+        if not _la:
+            cfg.pop("agent")
+providers = cfg.get(PK, {})
+if not isinstance(providers, dict):
+    providers = {}
 for pid, (name, mid, display) in provs.items():
-    providers[pid] = provider(pid, name, mid, display)
+    providers[pid] = build(pid, name, mid, display)
 # Drop MTPLX providers this key can no longer use (an earlier install may have
 # written them); anything that is not one of ours is left alone.
 for pid in [p for p in providers if p in CONTEXT and p not in provs]:
     del providers[pid]
-cfg["providers"] = providers
+cfg[PK] = providers
 
 cfg.setdefault("$schema", "https://opencode.ai/config.json")
 # Default model: Flash-Next when the key may use it, otherwise the first of the
@@ -1591,47 +1668,76 @@ _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs),
 if _default:
     cfg["model"] = f"{_default}/{provs[_default][1]}"
 _sub = "mtplx" if "mtplx" in provs else _default
-cfg["compaction"] = {"auto": True, "buffer": "25%"}
+cfg["compaction"] = {"auto": True} if legacy else {"auto": True, "buffer": "25%"}
 if _sub:
     _sub_model = f"{_sub}/{provs[_sub][1]}"
-    cfg["agents"] = {
+    _agents = {
         "general": {"mode": "subagent", "model": _sub_model},
         "explore": {"mode": "subagent", "model": _sub_model},
     }
-plugins = cfg.get("plugins", [])
-if plugin_path not in plugins:
-    plugins.append(plugin_path)
-# Only list the image plugin when it was actually installed (or kept from
-# an earlier run with it present on disk).
-if skip_img == "0" or os.path.isdir(image_plugin_path):
-    if image_plugin_path not in plugins:
-        plugins.append(image_plugin_path)
+    if legacy:
+        cfg["agent"] = _agents
+    else:
+        cfg["agents"] = _agents
+want_img = skip_img == "0" or os.path.isdir(image_plugin_path)
+if legacy:
+    ours = {plugin_path, image_plugin_path, as_uri(plugin_path), as_uri(image_plugin_path)}
+    plugins = cfg.get("plugin")
+    if not isinstance(plugins, list):
+        plugins = []
+    if isinstance(legacy_plugins, list):
+        plugins += [p for p in legacy_plugins if p not in plugins]
+    plugins = [p for p in plugins if p not in ours]
+    plugins.append(as_uri(plugin_path))
+    if want_img:
+        plugins.append(as_uri(image_plugin_path))
+    cfg["plugin"] = plugins
 else:
-    plugins = [p for p in plugins if p != image_plugin_path]
-cfg["plugins"] = plugins
+    plugins = cfg.get("plugins", [])
+    if plugin_path not in plugins:
+        plugins.append(plugin_path)
+    # Only list the image plugin when it was actually installed (or kept from
+    # an earlier run with it present on disk).
+    if want_img:
+        if image_plugin_path not in plugins:
+            plugins.append(image_plugin_path)
+    else:
+        plugins = [p for p in plugins if p != image_plugin_path]
+    cfg["plugins"] = plugins
 
 with open(cfg_path, "w") as f:
     json.dump(cfg, f, indent=2, ensure_ascii=False)
     f.write("\n")
 
-print("wrote " + cfg_path)
+print("wrote " + cfg_path + (" (legacy format)" if legacy else ""))
 for _pid, (_n, _mid, _d) in provs.items():
     print(f"  model: {_pid}/{_mid}")
 '@
 
 $pythonScriptFile = Join-Path $env:TEMP "mtplx-config-gen.py"
 $pythonScript | Set-Content $pythonScriptFile -Encoding UTF8
+$script:PyGenFile = $pythonScriptFile   # kept until the end: the verify step may re-run it
 
-try {
+# Run the generator. $Schema is "default" (current OpenCode) or "legacy".
+# Sets $script:GenExit and $script:GenOut.
+function Invoke-ConfigGen {
+    param([string]$Schema)
+    $env:MTPLX_SCHEMA = $Schema
     $oldEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"   # python's stderr must not abort the script before we read its exit code
     try {
         $pa = @($script:PyArgs)
-        $pyResult = (& $script:PyExe @pa $pythonScriptFile 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        $script:GenOut = (& $script:PyExe @pa $script:PyGenFile 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        $script:GenExit = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $oldEap
     }
-    if ($LASTEXITCODE -eq 0) {
+}
+
+try {
+    Invoke-ConfigGen "default"
+    $pyResult = $script:GenOut
+    if ($script:GenExit -eq 0) {
         Ok "Config written to $OC_CONFIG_FILE"
         if ($Fresh) {
             Info "mode: -Fresh (MTPLX-only config; other providers, if any, are in the backup)."
@@ -1668,7 +1774,6 @@ try {
         Ok "Wrote fallback config"
     }
 } finally {
-    Remove-Item $pythonScriptFile -ErrorAction SilentlyContinue
 }
 
 # ---------------------------------------------------------------------------
@@ -1858,17 +1963,31 @@ if ($NoVerify) {
                 $mtplxModels | ForEach-Object { "    - $_" }
             } else {
                 Warn "OpenCode does not list any MTPLX models (OpenCode $ocVer)."
-                Warn "  Output of 'opencode models':"
-                Warn "  $ocModels"
-                Warn "  -> If OpenCode is an old version it may not read this config format;"
-                Warn "     run 'opencode upgrade' (or reinstall it) and re-run this script."
-                Warn "  -> Otherwise check $OC_CONFIG_FILE for a config error."
+                Info "This OpenCode may use the older config format. Trying that..."
+                Invoke-ConfigGen "legacy"
+                if ($script:GenExit -eq 0) {
+                    $ocModels2 = (& $ocExe models 2>&1 | Out-String)
+                    $mtplxModels2 = @($ocModels2 -split "`r?`n" | Where-Object { $_ -match '^mtplx' })
+                    if ($mtplxModels2.Count -gt 0) {
+                        Ok "OpenCode $ocVer needs the older config format; wrote it that way."
+                        Ok "OpenCode sees $($mtplxModels2.Count) MTPLX model(s):"
+                        $mtplxModels2 | ForEach-Object { "    - $_" }
+                    } else {
+                        Invoke-ConfigGen "default"   # leave the current format in place
+                        Warn "Still no MTPLX models. Output of 'opencode models':"
+                        Warn "  $ocModels2"
+                        Warn "  -> Try 'opencode upgrade', then re-run this script, and send the output above."
+                    }
+                } else {
+                    Warn "Could not write the older format: $($script:GenOut)"
+                }
             }
         } catch {
             Warn "Could not run 'opencode models': $_"
         }
     }
 
+    if ($script:PyGenFile) { Remove-Item $script:PyGenFile -ErrorAction SilentlyContinue }
     Step "Done"
     Write-Output ""
     Write-Output "All done. Next:"
