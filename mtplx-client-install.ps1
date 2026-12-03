@@ -1544,6 +1544,10 @@ if _allowed is not None:
     if _only:
         provs = _only
 
+if not provs:
+    print("ERROR: the host's /router/models lists none of the known MTPLX providers.", file=sys.stderr)
+    sys.exit(1)
+
 # Context window per provider, matching the host's CONTEXT_WINDOW in
 # model-config/*.conf (sized from the 2026-12-02 memory/quality benchmark).
 CONTEXT = {
@@ -1624,6 +1628,8 @@ with open(cfg_path, "w") as f:
     f.write("\n")
 
 print("wrote " + cfg_path)
+for _pid, (_n, _mid, _d) in provs.items():
+    print(f"  model: {_pid}/{_mid}")
 '@
 
 $pythonScriptFile = Join-Path $env:TEMP "mtplx-config-gen.py"
@@ -1671,7 +1677,7 @@ try {
   "plugins": ["$PLUGIN_DIR"]
 }
 "@
-        $fallback | Set-Content $OC_CONFIG_FILE -Encoding UTF8
+        $fallback | Set-Content $OC_CONFIG_FILE -Encoding ASCII
         Ok "Wrote fallback config"
     }
 } finally {
@@ -1837,13 +1843,38 @@ if ($NoVerify) {
         Warn "    will report that until the host restarts it."
     }
 
-    # Verify OpenCode binary works
-    if (Test-Path $OC_BIN) {
+    # Verify OpenCode binary works, and that it actually reads the MTPLX models
+    # from the config (the checks above only prove the host is reachable).
+    $ocExe = $null
+    if (Test-Path $OC_BIN) { $ocExe = $OC_BIN }
+    else {
+        $ocCmd = Get-Command opencode -ErrorAction SilentlyContinue
+        if ($ocCmd) { $ocExe = $ocCmd.Source }
+    }
+    if ($ocExe) {
+        $ocVer = ""
         try {
-            $ocVer = & $OC_BIN --version 2>&1
+            $ocVer = (& $ocExe --version 2>&1 | Out-String).Trim()
             Ok "OpenCode works: $ocVer"
         } catch {
             Warn "OpenCode binary exists but may not run: $_"
+        }
+        try {
+            $ocModels = (& $ocExe models 2>&1 | Out-String)
+            $mtplxModels = @($ocModels -split "`r?`n" | Where-Object { $_ -match '^mtplx' })
+            if ($mtplxModels.Count -gt 0) {
+                Ok "OpenCode sees $($mtplxModels.Count) MTPLX model(s):"
+                $mtplxModels | ForEach-Object { "    - $_" }
+            } else {
+                Warn "OpenCode does not list any MTPLX models (OpenCode $ocVer)."
+                Warn "  Output of 'opencode models':"
+                Warn "  $ocModels"
+                Warn "  -> If OpenCode is an old version it may not read this config format;"
+                Warn "     run 'opencode upgrade' (or reinstall it) and re-run this script."
+                Warn "  -> Otherwise check $OC_CONFIG_FILE for a config error."
+            }
+        } catch {
+            Warn "Could not run 'opencode models': $_"
         }
     }
 
