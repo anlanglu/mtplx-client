@@ -60,7 +60,15 @@ Jobs are serialised on a single host-side lock, so heavy traffic just means
 a longer queue, and you need no local model, disk, or Apple Silicon. This
 works the same on Windows. `generate_image` can take one or more local
 reference images and the host will edit them; `generate_video` can animate
-a local keyframe image (as the first or last frame of the clip). The
+a local keyframe image (as the first or last frame of the clip). Completed
+video clips also come down with a first-frame PNG you (or an agent with
+vision) can look at without the MP4. `upscale_image` runs Real-ESRGAN on
+the host (2x or 4x, saved to a new file). Ask for a **style** and the agent
+can apply a curated LoRA (anime, voxel, clay, outrun, outpaint, object
+removal, …) — the host publishes the current list with its use-when notes.
+`enhance_prompt: true` lets a host chat model rewrite a short prompt into a
+richer one before rendering; if the enhancer is cold or busy your original
+prompt is used, untouched. The
 weights are gated behind the MiniMax Community License (not usable in
 US/EU/UK/South Korea, and not for improving other AI models). Use
 `--skip-image` / `-SkipImage` if you don't want either tool at all.
