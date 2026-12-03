@@ -416,15 +416,27 @@ if ($SkipTailscale) {
 # ---------------------------------------------------------------------------
 # Step 2/5: Install OpenCode
 # ---------------------------------------------------------------------------
-# GitHub's "latest" flag on the OpenCode repo is pinned to an old 1.x release
-# (1.19.6) while 2.x releases exist, so ask for the newest published release.
-function Get-LatestOpenCodeTag {
+# OpenCode publishes its CLI builds through its own update service, which lists
+# the newest version with a download URL and SHA-256 per file (this is what the
+# official docs' Windows download links use). GitHub's "latest" flag on the
+# repo is pinned to an old 1.x release (1.19.6), so do not use that.
+function Get-OpenCodeArch {
+    if ([Environment]::Is64BitOperatingSystem) {
+        $procArch = (Get-CimInstance Win32_Processor).Architecture | Select-Object -First 1
+        if ($procArch -eq 12) { return "arm64" }   # 12 = ARM64, 9 = x64
+    }
+    return "x64"
+}
+
+function Get-OpenCodeRelease {
+    param([string]$Arch)
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $rels = @(Invoke-RestMethod -Uri "https://api.github.com/repos/anomalyco/opencode/releases?per_page=15" `
-            -Headers @{ "User-Agent" = "mtplx-installer" })
-        $first = $rels | Where-Object { -not $_.draft -and -not $_.prerelease } | Select-Object -First 1
-        if ($first) { return [string]$first.tag_name }
+        $m = Invoke-RestMethod -Uri "https://opencode.ai/update/api/latest/cli/opencode" -Headers @{ "User-Agent" = "mtplx-installer" }
+        $f = $m.metadata.files."opencode-windows-$Arch.zip"
+        if ($m.version -and $f -and $f.url) {
+            return [pscustomobject]@{ Version = [string]$m.version; Url = [string]$f.url; Sha256 = [string]$f.sha256 }
+        }
     } catch { }
     return $null
 }
@@ -435,34 +447,35 @@ function Get-SemVer {
     return $null
 }
 
-# Download the OpenCode zip for $Tag (or GitHub's "latest" if $Tag is empty) and
-# put opencode.exe in $OC_BIN_DIR. Sets $script:OcZipOk (not a return value:
-# Info/Ok write to the output stream and would mix into one).
+# Download the release zip, verify its checksum and put opencode.exe at $Dest
+# (default: the copy this installer manages). Sets $script:OcZipOk (not a return
+# value: Info/Ok write to the output stream and would mix into one).
 function Install-OpenCodeZip {
-    param([string]$Tag, [string]$Dest = $OC_BIN)
+    param($Release, [string]$Dest = $OC_BIN)
     $script:OcZipOk = $false
-    $ProgressPreference = "SilentlyContinue"   # PS 5.1's progress bar slows Invoke-WebRequest to a crawl
-    Info "Downloading OpenCode for Windows..."
-
-    # Detect architecture
-    $arch = "x64"
-    if ([Environment]::Is64BitOperatingSystem) {
-        $procArch = (Get-CimInstance Win32_Processor).Architecture | Select-Object -First 1
-        # 9 = x64, 12 = ARM64
-        if ($procArch -eq 12) { $arch = "arm64" }
+    if (-not $Release) {
+        Err "Could not look up the newest OpenCode from opencode.ai. Install it from https://opencode.ai/v2/docs and re-run this script."
+        return
     }
-
-    $base = "https://github.com/anomalyco/opencode/releases"
-    $downloadUrl = if ($Tag) { "$base/download/$Tag/opencode-windows-${arch}.zip" } else { "$base/latest/download/opencode-windows-${arch}.zip" }
-    $tempZip = Join-Path $env:TEMP "opencode-windows-${arch}.zip"
-
-    Info "URL: $downloadUrl"
-    Info "Architecture: $arch"
+    $ProgressPreference = "SilentlyContinue"   # PS 5.1's progress bar slows Invoke-WebRequest to a crawl
+    Info "Downloading OpenCode $($Release.Version) for Windows..."
+    Info "URL: $($Release.Url)"
+    $tempZip = Join-Path $env:TEMP "opencode-windows.zip"
 
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -Uri $downloadUrl -OutFile $tempZip -UseBasicParsing
+        Invoke-WebRequest -Uri $Release.Url -OutFile $tempZip -UseBasicParsing
         Ok "Downloaded ($([math]::Round((Get-Item $tempZip).Length / 1MB, 1)) MB)"
+
+        if ($Release.Sha256) {
+            $hash = (Get-FileHash $tempZip -Algorithm SHA256).Hash
+            if ($hash -ne $Release.Sha256) {
+                Err "Checksum mismatch (got $hash, expected $($Release.Sha256)); not installing."
+                Remove-Item $tempZip -Force -ErrorAction SilentlyContinue
+                return
+            }
+            Ok "Checksum verified"
+        }
 
         $destDir = Split-Path $Dest -Parent
         if (-not (Test-Path $destDir)) {
@@ -481,7 +494,7 @@ function Install-OpenCodeZip {
             return
         }
         Copy-Item $exeFiles[0].FullName $Dest -Force
-        Ok "Extracted to $Dest"
+        Ok "Installed to $Dest"
 
         Remove-Item $tempZip -Force -ErrorAction SilentlyContinue
         Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -502,13 +515,14 @@ function Install-OpenCodeZip {
     }
 }
 
-# Bring every OpenCode on this machine up to the newest release: each copy on
-# PATH plus the one this installer manages. `opencode upgrade <tag>` first (a
-# plain `opencode upgrade` if the release lookup failed); if that does not take
-# for the managed copy, replace it from the zip. Only current OpenCode versions
-# are supported (older ones read a different config format).
+# Bring every OpenCode on this machine up to the newest release. A plain .exe is
+# replaced in place from the official zip (`opencode upgrade` cannot update it:
+# "installation method not found"); anything else (npm shim, ...) gets
+# `opencode upgrade --major <version>`. Only current OpenCode versions are
+# supported (older ones read a different config format).
 function Update-OpenCode {
-    param([string]$Tag)
+    param($Release)
+    $Tag = if ($Release) { $Release.Version } else { "" }
     $want = Get-SemVer $Tag
     $exes = @()
     foreach ($c in @(Get-Command opencode -All -ErrorAction SilentlyContinue)) {
@@ -517,36 +531,31 @@ function Update-OpenCode {
     if ((Test-Path $OC_BIN) -and ($exes -notcontains $OC_BIN)) { $exes += $OC_BIN }
     $exes = @($exes | Select-Object -Unique)
     if ($exes.Count -eq 0) { return }
-    if (-not $want) { Warn "Could not look up the newest OpenCode release (GitHub unreachable or rate-limited); trying a plain 'opencode upgrade'." }
+    if (-not $want) { Warn "Could not look up the newest OpenCode from opencode.ai; trying a plain 'opencode upgrade'." }
 
     foreach ($exe in $exes) {
         $have = Get-SemVer ((& $exe --version 2>&1 | Out-String))
         if ($want -and $have -and $have -ge $want) { Ok "OpenCode at $exe is $have (current)"; continue }
-        # The copy this installer manages came from the release zip. `opencode
-        # upgrade` cannot update it ("installation method not found": it only
-        # knows curl/npm/pnpm/bun/yarn/vp/brew/winget), so replace it directly.
-        if ($Tag -and $exe -eq $OC_BIN) {
-            Info "OpenCode at $exe (version $have) came from the release zip; replacing it with $Tag..."
-            Install-OpenCodeZip $Tag
+
+        if ($Release -and $exe -like "*.exe") {
+            Info "Replacing OpenCode at $exe (version $have) with $Tag..."
+            Install-OpenCodeZip -Release $Release -Dest $exe
             if ($script:OcZipOk) {
-                $after = Get-SemVer ((& $OC_BIN --version 2>&1 | Out-String))
-                if ($after) { Ok "OpenCode at $OC_BIN is now $after" }
+                $after = Get-SemVer ((& $exe --version 2>&1 | Out-String))
+                if ($after) { Ok "OpenCode at $exe is now $after" }
             } else {
-                Warn "Could not install OpenCode $Tag. Install it from https://opencode.ai/v2/docs and re-run this script."
+                Warn "Could not replace $exe. Download OpenCode from https://opencode.ai/v2/docs and re-run this script."
             }
             continue
         }
+
         Info "Upgrading OpenCode at $exe (version $have)..."
         $oldEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"   # upgrade writes progress to stderr
         try {
-            Info "  (this downloads OpenCode, ~100 MB; usually under a minute, up to a few on a slow link)"
-            # Without --major, `opencode upgrade` stays within the current major
-            # version (1.x never reaches 2.x). Only pass it when crossing a major
-            # version: current 2.x builds do not list the flag.
             $wantMajor = if ($want) { $want.Major } else { 2 }
             $uargs = @("upgrade")
-            if ($have -and $have.Major -lt $wantMajor) { $uargs += "--major" }
+            if ($have -and $have.Major -lt $wantMajor) { $uargs += "--major" }   # without it 1.x never reaches 2.x
             if ($Tag) { $uargs += $Tag }
             Info "  running: opencode $($uargs -join ' ')"
             $upOut = (& $exe @uargs 2>&1 | ForEach-Object { Write-Host "    $_"; "$_" }) -join "`n"
@@ -557,18 +566,6 @@ function Update-OpenCode {
         $moved = $after -and (($want -and $after -ge $want) -or (-not $want -and $have -and $after -gt $have))
         if ($moved) { Ok "OpenCode at $exe is now $after"; continue }
         Warn "'opencode upgrade' left $exe at $after. It said: $upOut"
-        # A plain .exe (not an npm/winget shim) that upgrade cannot manage, e.g.
-        # "installation method not found": replace that very file from the zip.
-        if ($Tag -and $exe -like "*.exe") {
-            Info "Replacing $exe in place with $Tag from the release zip..."
-            Install-OpenCodeZip -Tag $Tag -Dest $exe
-            if ($script:OcZipOk) {
-                $after = Get-SemVer ((& $exe --version 2>&1 | Out-String))
-                if ($after) { Ok "OpenCode at $exe is now $after" }
-            } else {
-                Warn "Could not replace $exe. Install OpenCode $Tag from https://opencode.ai/v2/docs and re-run this script."
-            }
-        }
     }
 
     # Which one does a new terminal run? Say so if it is still old.
@@ -577,8 +574,7 @@ function Update-OpenCode {
         $fv = Get-SemVer ((& $first.Source --version 2>&1 | Out-String))
         Info "'opencode' in a new terminal runs $($first.Source) (version $fv)"
         if ($want -and $fv -and $fv -lt $want) {
-            $mj = if ($fv.Major -lt $want.Major) { "--major " } else { "" }
-            Warn "That copy is still older than $want. Run:  `"$($first.Source)`" upgrade $mj$Tag"
+            Warn "That copy is still older than $want. Install OpenCode from https://opencode.ai/v2/docs"
             Warn "or delete it so the newer copy in $OC_BIN_DIR is used."
         }
     }
@@ -592,13 +588,13 @@ if ($SkipOpencode -or $Update) {
     Step "2/5  Install OpenCode"
 
     $ocOnPath = Get-Command opencode -ErrorAction SilentlyContinue
-    $ocTag = Get-LatestOpenCodeTag
-    if ($ocTag) { Info "Newest OpenCode release: $ocTag" }
+    $ocRel = Get-OpenCodeRelease (Get-OpenCodeArch)
+    if ($ocRel) { Info "Newest OpenCode release: $($ocRel.Version)" }
     if ((Test-Path $OC_BIN) -or $ocOnPath) {
         Ok "OpenCode already installed: $(if (Test-Path $OC_BIN) { $OC_BIN } else { $ocOnPath.Source })"
-        Update-OpenCode -Tag $ocTag
+        Update-OpenCode -Release $ocRel
     } else {
-        Install-OpenCodeZip $ocTag
+        Install-OpenCodeZip -Release $ocRel
         if (-not $script:OcZipOk) { exit 1 }
     }
 }
@@ -1988,11 +1984,11 @@ if ($NoVerify) {
                 # An old OpenCode does not read this config format. Only current
                 # versions are supported, so bring it up to date and look again.
                 Warn "OpenCode does not list any MTPLX models (OpenCode $ocVer)."
-                $newTag = Get-LatestOpenCodeTag
+                $newRel = Get-OpenCodeRelease (Get-OpenCodeArch)
                 $haveV = Get-SemVer $ocVer
-                $wantV = Get-SemVer $newTag
-                if (-not $newTag -or ($haveV -and $wantV -and $haveV -lt $wantV)) {
-                    Update-OpenCode -Tag $newTag
+                $wantV = if ($newRel) { Get-SemVer $newRel.Version } else { $null }
+                if (-not $newRel -or ($haveV -and $wantV -and $haveV -lt $wantV)) {
+                    Update-OpenCode -Release $newRel
                     $ocVer2 = (& $ocExe --version 2>&1 | Out-String).Trim()
                     $ocModels2 = (& $ocExe models 2>&1 | Out-String)
                     $mtplxModels2 = @($ocModels2 -split "`r?`n" | Where-Object { $_ -match '^mtplx' })
