@@ -111,7 +111,7 @@ function Get-HelpText {
     Write-Output "  -SkipOpencode   Skip OpenCode install."
     Write-Output "  -SkipImage      Do not install the media-generation plugin at all."
     Write-Output "  -NoVerify      Skip network verification."
-    Write-Output "  -Update        Re-read base + key from existing config; re-apply plugins + config merge."
+    Write-Output "  -Update        Re-read base + key from existing config; re-apply plugins + config merge; bring OpenCode up to 2.x."
     Write-Output ""
     Write-Output "After the first setup, just re-download the installer and run:"
     Write-Output "  .\mtplx-client-install.ps1 -Update"
@@ -580,10 +580,9 @@ function Update-OpenCode {
     }
 }
 
-if ($SkipOpencode -or $Update) {
+if ($SkipOpencode) {
     Step "2/5  Install OpenCode (skipped)"
-    if ($Update) { Info "-Update: you already have OpenCode; not installing it again." }
-    else { Info "-SkipOpencode set." }
+    Info "-SkipOpencode set."
 } else {
     Step "2/5  Install OpenCode"
 

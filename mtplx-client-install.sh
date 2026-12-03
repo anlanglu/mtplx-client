@@ -53,7 +53,8 @@
 #   --skip-image       do not install the media-generation plugin (image + video)
 #   --no-verify         skip the network verification at the end
 #   --update          re-read base + key from your existing config and re-apply
-#                     plugins + config merge (no key needed).  If the config
+#                     plugins + config merge (no key needed), and bring
+#                     OpenCode up to 2.x if it is older.  If the config
 #                     file doesn't exist yet, falls through to normal setup.
 #   -h | --help
 #
@@ -319,14 +320,45 @@ fi
 # ---------------------------------------------------------------------------
 # 2. OpenCode
 # ---------------------------------------------------------------------------
-if [ "$SKIP_OC" = "1" ] || [ "$UPDATE" = "1" ]; then
+# Only OpenCode 2.x reads the config this installer writes. 1.x installs (and
+# `opencode upgrade` without --major, which stays on 1.x) show no MTPLX models.
+oc_major() {
+  opencode --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d. -f1
+}
+
+ensure_current_opencode() {
+  local major
+  major="$(oc_major)"
+  if [ -z "$major" ] || [ "$major" -ge 2 ] 2>/dev/null; then return 0; fi
+  warn "OpenCode $(opencode --version 2>/dev/null | head -1) is too old (2.x needed); upgrading."
+  info "opencode upgrade --major"
+  opencode upgrade --major || warn "'opencode upgrade --major' failed."
+  hash -r 2>/dev/null || true
+  major="$(oc_major)"
+  if [ -n "$major" ] && [ "$major" -lt 2 ]; then
+    info "still $(opencode --version 2>/dev/null | head -1); running the official installer: curl -fsSL https://opencode.ai/v2/install | bash"
+    curl -fsSL https://opencode.ai/v2/install | bash || warn "official installer failed."
+    # Make the new copy win over an older one earlier on PATH, for this session.
+    [ -x "$HOME/.opencode/bin/opencode" ] && export PATH="$HOME/.opencode/bin:$PATH"
+    hash -r 2>/dev/null || true
+    major="$(oc_major)"
+  fi
+  if [ -n "$major" ] && [ "$major" -ge 2 ]; then
+    ok "OpenCode is now $(opencode --version 2>/dev/null | head -1)"
+  else
+    warn "OpenCode is still $(opencode --version 2>/dev/null | head -1). Install 2.x from https://opencode.ai/v2/docs and re-run this script."
+  fi
+}
+
+if [ "$SKIP_OC" = "1" ]; then
   step "OpenCode (skipped)"
-  if [ "$UPDATE" = "1" ]; then info "--update: you already have OpenCode; not installing it again."; else info "--skip-opencode set."; fi
+  info "--skip-opencode set."
 else
   step "2/5  Install OpenCode"
   if command -v opencode >/dev/null 2>&1; then
     ok "OpenCode already installed: $(opencode --version 2>/dev/null | head -1 || true)"
     ensure_opencode_path
+    ensure_current_opencode
   else
     info "curl -fsSL https://opencode.ai/v2/install | bash"
     if curl -fsSL https://opencode.ai/v2/install | bash; then
