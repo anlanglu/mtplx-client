@@ -245,17 +245,98 @@ if ($os -notmatch "Windows") {
 Ok "Windows detected"
 
 # Need curl (or at least Invoke-WebRequest) and python3
-if (-not (Test-Command "curl")) {
-    Err "curl is required. Install it or run from PowerShell 7+ (it ships curl)."
+if (-not (Test-Command "curl.exe")) {
+    Err "curl.exe is required (it ships with Windows 10 version 1803 and later). Install it or update Windows."
     exit 1
 }
 Ok "curl available"
 
-if (-not (Test-Command "python3")) {
-    Err "python3 is required for config generation. Install Python from python.org or via winget install Python.Python.3.12"
-    exit 1
+# Python 3 merges the OpenCode config. On Windows "python3" is often only
+# Microsoft's Store shortcut: it is on PATH but prints "Python was not found"
+# when run, so finding the command is not enough. Run each candidate and check
+# that it really is Python 3; if none works, install Python for this user.
+$script:PyExe = $null
+$script:PyArgs = @()
+
+function Find-Python {
+    $cands = New-Object System.Collections.Generic.List[object]
+    foreach ($spec in @("python3", "python", "py -3")) {
+        $parts = @($spec -split ' ')
+        $c = Get-Command $parts[0] -ErrorAction SilentlyContinue
+        if ($c -and $c.Source) { $cands.Add(@{ Exe = $c.Source; PyArgs = @($parts | Select-Object -Skip 1) }) }
+    }
+    # Where the winget / python.org installers put it (a fresh install is not on this session's PATH yet).
+    foreach ($root in @("$env:LOCALAPPDATA\Programs\Python", $env:ProgramFiles)) {
+        if ($root -and (Test-Path $root)) {
+            foreach ($f in @(Get-ChildItem $root -Directory -Filter "Python3*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+                $exe = Join-Path $f.FullName "python.exe"
+                if (Test-Path $exe) { $cands.Add(@{ Exe = $exe; PyArgs = @() }) }
+            }
+        }
+    }
+    foreach ($c in $cands) {
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $pa = @($c.PyArgs)
+            $out = (& $c.Exe @pa --version 2>&1 | ForEach-Object { "$_" }) -join " "
+            if ($LASTEXITCODE -eq 0 -and $out -match '^\s*Python 3\.') {
+                $script:PyExe = $c.Exe
+                $script:PyArgs = @($c.PyArgs)
+                return $true
+            }
+        } catch {
+        } finally {
+            $ErrorActionPreference = $oldEap
+        }
+    }
+    return $false
 }
-Ok "python3 available"
+
+function Install-Python {
+    Info "Python 3 was not found (or only the Microsoft Store shortcut exists). Installing Python for this user..."
+    if (Test-Command "winget") {
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"   # winget may write to stderr; that must not abort the install
+        try {
+            Info "winget install Python.Python.3.12"
+            & winget install -e --id Python.Python.3.12 --scope user --silent --accept-package-agreements --accept-source-agreements 2>&1 | ForEach-Object { "    $_" } | Out-Host
+        } catch {
+            Warn "winget could not install Python: $_"
+        } finally {
+            $ErrorActionPreference = $oldEap
+        }
+        $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+        if (Find-Python) { return }
+    }
+    try {
+        $archName = "amd64"
+        try { if ((Get-CimInstance Win32_Processor | Select-Object -First 1).Architecture -eq 12) { $archName = "arm64" } } catch {}
+        $url = "https://www.python.org/ftp/python/3.12.10/python-3.12.10-$archName.exe"
+        $tmp = Join-Path $env:TEMP "python-3.12.10-$archName.exe"
+        Info "Downloading $url"
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
+        Info "Running the Python installer (silent, current user only)..."
+        Start-Process -FilePath $tmp -ArgumentList @("/quiet", "InstallAllUsers=0", "PrependPath=1", "Include_launcher=0", "Include_test=0", "Include_doc=0") -Wait | Out-Null
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    } catch {
+        Warn "Could not install Python automatically: $_"
+    }
+    $env:PATH = [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+}
+
+if (-not (Find-Python)) {
+    Install-Python
+    if (-not (Find-Python)) {
+        Err "Python 3 is required to write the OpenCode config, and it could not be installed automatically."
+        Err "Install it from https://www.python.org/downloads/ (tick 'Add python.exe to PATH'),"
+        Err "or run: winget install Python.Python.3.12   -- then open a NEW PowerShell window and run this script again."
+        Err "(If 'python3' opens the Microsoft Store, turn it off in Settings > Apps > Advanced app settings > App execution aliases.)"
+        exit 1
+    }
+}
+Ok "Python 3 available ($script:PyExe)"
 
 # Check admin for winget / system-level installs
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -1511,7 +1592,14 @@ $pythonScriptFile = Join-Path $env:TEMP "mtplx-config-gen.py"
 $pythonScript | Set-Content $pythonScriptFile -Encoding UTF8
 
 try {
-    $pyResult = python3 $pythonScriptFile 2>&1
+    $oldEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"   # python's stderr must not abort the script before we read its exit code
+    try {
+        $pa = @($script:PyArgs)
+        $pyResult = (& $script:PyExe @pa $pythonScriptFile 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    } finally {
+        $ErrorActionPreference = $oldEap
+    }
     if ($LASTEXITCODE -eq 0) {
         Ok "Config written to $OC_CONFIG_FILE"
         if ($Fresh) {
@@ -1653,7 +1741,7 @@ if ($NoVerify) {
     # Check Tailscale connectivity
     Info "Checking Tailscale connectivity..."
     try {
-        $health = curl -fsS -m 15 "${Base}/health" 2>&1
+        $health = curl.exe -fsS -m 15 "${Base}/health" 2>&1
         if ($health) {
             Ok "Tailscale connectivity OK (health endpoint reachable)"
         } else {
@@ -1667,14 +1755,14 @@ if ($NoVerify) {
     # Check model endpoint with key (Authorization: Bearer, matching macOS script)
     Info "Checking model endpoint with API key..."
     try {
-        $models = curl -fsS -m 20 -H "Authorization: Bearer ${Key}" "${Base}/v1/models" 2>&1
+        $models = curl.exe -fsS -m 20 -H "Authorization: Bearer ${Key}" "${Base}/v1/models" 2>&1
         if ($models -match "mtplx-27b" -or $models -match "data") {
             Ok "key accepted — model list:"
-            $models | python3 -c "import sys,json
-try:
-    d=json.load(sys.stdin)
-    for m in d.get('data',[]): print('    - '+m.get('id','?'))
-except Exception: print('    '+sys.stdin.read()[:200])" 2>$null
+            try {
+                (($models -join "`n") | ConvertFrom-Json).data | ForEach-Object { "    - $($_.id)" }
+            } catch {
+                "    $($models -join ' ')"
+            }
         } else {
             Warn "Model endpoint returned unexpected response: $models"
         }
@@ -1685,7 +1773,7 @@ except Exception: print('    '+sys.stdin.read()[:200])" 2>$null
 
     Info "Checking the host-side image job service..."
     try {
-        $imgHealth = curl -fsS -m 15 "${Base}/image/health" 2>&1
+        $imgHealth = curl.exe -fsS -m 15 "${Base}/image/health" 2>&1
         if ($imgHealth) {
             Ok "image service reachable: $imgHealth"
         } else {
@@ -1699,7 +1787,7 @@ except Exception: print('    '+sys.stdin.read()[:200])" 2>$null
 
     Info "Checking the host-side video job service..."
     try {
-        $vidHealth = curl -fsS -m 15 "${Base}/video/health" 2>&1
+        $vidHealth = curl.exe -fsS -m 15 "${Base}/video/health" 2>&1
         if ($vidHealth) {
             Ok "video service reachable: $vidHealth"
         } else {
