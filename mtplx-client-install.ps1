@@ -416,6 +416,125 @@ if ($SkipTailscale) {
 # ---------------------------------------------------------------------------
 # Step 2/5: Install OpenCode
 # ---------------------------------------------------------------------------
+# GitHub's "latest" flag on the OpenCode repo is pinned to an old 1.x release
+# (1.19.6) while 2.x releases exist, so ask for the newest published release.
+function Get-LatestOpenCodeTag {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $rels = @(Invoke-RestMethod -Uri "https://api.github.com/repos/anomalyco/opencode/releases?per_page=15" `
+            -Headers @{ "User-Agent" = "mtplx-installer" })
+        $first = $rels | Where-Object { -not $_.draft -and -not $_.prerelease } | Select-Object -First 1
+        if ($first) { return [string]$first.tag_name }
+    } catch { }
+    return $null
+}
+
+function Get-SemVer {
+    param([string]$Text)
+    if ($Text -match '(\d+)\.(\d+)\.(\d+)') { return [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" }
+    return $null
+}
+
+# Download the OpenCode zip for $Tag (or GitHub's "latest" if $Tag is empty) and
+# put opencode.exe in $OC_BIN_DIR. Sets $script:OcZipOk (not a return value:
+# Info/Ok write to the output stream and would mix into one).
+function Install-OpenCodeZip {
+    param([string]$Tag)
+    $script:OcZipOk = $false
+    Info "Downloading OpenCode for Windows..."
+
+    # Detect architecture
+    $arch = "x64"
+    if ([Environment]::Is64BitOperatingSystem) {
+        $procArch = (Get-CimInstance Win32_Processor).Architecture | Select-Object -First 1
+        # 9 = x64, 12 = ARM64
+        if ($procArch -eq 12) { $arch = "arm64" }
+    }
+
+    $base = "https://github.com/anomalyco/opencode/releases"
+    $downloadUrl = if ($Tag) { "$base/download/$Tag/opencode-windows-${arch}.zip" } else { "$base/latest/download/opencode-windows-${arch}.zip" }
+    $tempZip = Join-Path $env:TEMP "opencode-windows-${arch}.zip"
+
+    Info "URL: $downloadUrl"
+    Info "Architecture: $arch"
+
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $downloadUrl -OutFile $tempZip -UseBasicParsing
+        Ok "Downloaded ($([math]::Round((Get-Item $tempZip).Length / 1MB, 1)) MB)"
+
+        if (-not (Test-Path $OC_BIN_DIR)) {
+            New-Item -ItemType Directory -Path $OC_BIN_DIR -Force | Out-Null
+        }
+
+        $extractDir = Join-Path $env:TEMP "opencode-extract"
+        if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+        Expand-Archive -Path $tempZip -DestinationPath $extractDir -Force
+
+        # @() keeps a single match an array: under StrictMode a lone FileInfo has no .Count
+        $exeFiles = @(Get-ChildItem $extractDir -Filter "opencode.exe" -Recurse)
+        if ($exeFiles.Count -eq 0) {
+            Err "No opencode.exe found in downloaded zip"
+            return
+        }
+        Copy-Item $exeFiles[0].FullName $OC_BIN -Force
+        Ok "Extracted to $OC_BIN"
+
+        Remove-Item $tempZip -Force -ErrorAction SilentlyContinue
+        Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+
+        # Add to user PATH if not already there
+        $userPath = [System.Environment]::GetEnvironmentVariable("PATH", "User")
+        if ($userPath -notmatch [regex]::Escape($OC_BIN_DIR)) {
+            [System.Environment]::SetEnvironmentVariable("PATH", "$userPath;$OC_BIN_DIR", "User")
+            $env:PATH = "$env:PATH;$OC_BIN_DIR"   # append: never replace the session PATH
+            Ok "Added to PATH"
+        }
+        $script:OcZipOk = $true
+    } catch {
+        Err "Failed to download/install OpenCode: $_"
+    }
+}
+
+# Bring an existing OpenCode up to the newest release: `opencode upgrade <tag>`
+# first, and if that does not take, replace the copy this installer manages.
+# Only current OpenCode versions are supported (older ones read a different
+# config format).
+function Update-OpenCode {
+    param([string]$Exe, [string]$Tag)
+    if (-not $Tag) { return }
+    $want = Get-SemVer $Tag
+    $have = Get-SemVer ((& $Exe --version 2>&1 | Out-String))
+    if ($have -and $want -and $have -ge $want) { return }
+    Info "OpenCode $have is older than $want; upgrading (opencode upgrade $Tag)..."
+    $oldEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"   # upgrade writes progress to stderr
+    try {
+        $upOut = (& $Exe upgrade $Tag 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    } finally {
+        $ErrorActionPreference = $oldEap
+    }
+    $after = Get-SemVer ((& $Exe --version 2>&1 | Out-String))
+    if ($after -and $after -ge $want) {
+        Ok "OpenCode upgraded to $after"
+        return
+    }
+    Warn "'opencode upgrade' did not change the version (still $after): $upOut"
+    if (Test-Path $OC_BIN) {
+        Info "Replacing the installed copy with $Tag instead..."
+        Install-OpenCodeZip $Tag
+        if ($script:OcZipOk) {
+            $after = Get-SemVer ((& $OC_BIN --version 2>&1 | Out-String))
+            if ($after) { Ok "OpenCode is now $after" }
+        } else {
+            Warn "Could not install OpenCode $Tag. Install it from https://opencode.ai and re-run this script."
+        }
+    } else {
+        Warn "Upgrade OpenCode yourself (https://opencode.ai) and re-run this script."
+    }
+}
+
 if ($SkipOpencode -or $Update) {
     Step "2/5  Install OpenCode (skipped)"
     if ($Update) { Info "-Update: you already have OpenCode; not installing it again." }
@@ -424,72 +543,18 @@ if ($SkipOpencode -or $Update) {
     Step "2/5  Install OpenCode"
 
     $ocOnPath = Get-Command opencode -ErrorAction SilentlyContinue
+    $ocTag = Get-LatestOpenCodeTag
+    if ($ocTag) { Info "Newest OpenCode release: $ocTag" }
     if (Test-Path $OC_BIN) {
         $ver = & $OC_BIN --version 2>&1 | Select-String -Pattern "opencode" | Select-Object -First 1
         Ok "OpenCode already installed: $ver"
+        Update-OpenCode -Exe $OC_BIN -Tag $ocTag
     } elseif ($ocOnPath) {
         Ok "OpenCode already installed: $($ocOnPath.Source)"
+        Update-OpenCode -Exe $ocOnPath.Source -Tag $ocTag
     } else {
-        Info "Downloading OpenCode for Windows..."
-
-        # Detect architecture
-        $arch = "x64"
-        if ([Environment]::Is64BitOperatingSystem) {
-            $procArch = (Get-CimInstance Win32_Processor).Architecture | Select-Object -First 1
-            # 9 = x64, 12 = ARM64
-            if ($procArch -eq 12) { $arch = "arm64" }
-        }
-
-        $downloadUrl = "https://github.com/anomalyco/opencode/releases/latest/download/opencode-windows-${arch}.zip"
-        $tempZip = Join-Path $env:TEMP "opencode-windows-${arch}.zip"
-
-        Info "URL: $downloadUrl"
-        Info "Architecture: $arch"
-
-        try {
-            # Download
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            Invoke-WebRequest -Uri $downloadUrl -OutFile $tempZip -UseBasicParsing
-            Ok "Downloaded ($([math]::Round((Get-Item $tempZip).Length / 1MB, 1)) MB)"
-
-            # Create bin directory
-            if (-not (Test-Path $OC_BIN_DIR)) {
-                New-Item -ItemType Directory -Path $OC_BIN_DIR -Force | Out-Null
-            }
-
-            # Extract
-            $extractDir = Join-Path $env:TEMP "opencode-extract"
-            if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
-            New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
-            Expand-Archive -Path $tempZip -DestinationPath $extractDir -Force
-
-            # Find the binary (may be in a subfolder)
-            # @() keeps a single match an array: under StrictMode a lone FileInfo has no .Count
-            $exeFiles = @(Get-ChildItem $extractDir -Filter "opencode.exe" -Recurse)
-            if ($exeFiles.Count -eq 0) {
-                Err "No opencode.exe found in downloaded zip"
-                exit 1
-            }
-
-            $srcExe = $exeFiles[0].FullName
-            Copy-Item $srcExe $OC_BIN -Force
-            Ok "Extracted to $OC_BIN"
-
-            # Cleanup
-            Remove-Item $tempZip -Force -ErrorAction SilentlyContinue
-            Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
-
-            # Add to user PATH if not already there
-            $userPath = [System.Environment]::GetEnvironmentVariable("PATH", "User")
-            if ($userPath -notmatch [regex]::Escape($OC_BIN_DIR)) {
-                [System.Environment]::SetEnvironmentVariable("PATH", "$userPath;$OC_BIN_DIR", "User")
-                $env:PATH = "$env:PATH;$OC_BIN_DIR"   # append: never replace the session PATH
-                Ok "Added to PATH"
-            }
-        } catch {
-            Err "Failed to download/install OpenCode: $_"
-            exit 1
-        }
+        Install-OpenCodeZip $ocTag
+        if (-not $script:OcZipOk) { exit 1 }
     }
 }
 
@@ -1876,28 +1941,28 @@ if ($NoVerify) {
                 $mtplxModels | ForEach-Object { "    - $_" }
             } else {
                 # An old OpenCode does not read this config format. Only current
-                # versions are supported, so upgrade it and look again.
+                # versions are supported, so bring it up to date and look again.
                 Warn "OpenCode does not list any MTPLX models (OpenCode $ocVer)."
-                Info "Upgrading OpenCode (opencode upgrade)..."
-                $oldEap = $ErrorActionPreference
-                $ErrorActionPreference = "Continue"   # upgrade writes progress to stderr
-                try {
-                    $upOut = (& $ocExe upgrade 2>&1 | ForEach-Object { "$_" }) -join "`n"
+                $newTag = Get-LatestOpenCodeTag
+                $haveV = Get-SemVer $ocVer
+                $wantV = Get-SemVer $newTag
+                if ($newTag -and $haveV -and $wantV -and $haveV -lt $wantV) {
+                    Update-OpenCode -Exe $ocExe -Tag $newTag
                     $ocVer2 = (& $ocExe --version 2>&1 | Out-String).Trim()
                     $ocModels2 = (& $ocExe models 2>&1 | Out-String)
-                } finally {
-                    $ErrorActionPreference = $oldEap
-                }
-                $mtplxModels2 = @($ocModels2 -split "`r?`n" | Where-Object { $_ -match '^mtplx' })
-                if ($mtplxModels2.Count -gt 0) {
-                    Ok "Upgraded OpenCode ($ocVer -> $ocVer2). It now sees $($mtplxModels2.Count) MTPLX model(s):"
-                    $mtplxModels2 | ForEach-Object { "    - $_" }
+                    $mtplxModels2 = @($ocModels2 -split "`r?`n" | Where-Object { $_ -match '^mtplx' })
+                    if ($mtplxModels2.Count -gt 0) {
+                        Ok "OpenCode $ocVer2 sees $($mtplxModels2.Count) MTPLX model(s):"
+                        $mtplxModels2 | ForEach-Object { "    - $_" }
+                    } else {
+                        Warn "Still no MTPLX models (OpenCode $ocVer2). Output of 'opencode models':"
+                        Warn "  $ocModels2"
+                        Warn "  -> Check $OC_CONFIG_FILE for a config error."
+                    }
                 } else {
-                    Warn "Still no MTPLX models after the upgrade (OpenCode $ocVer2)."
-                    Warn "  'opencode upgrade' said: $upOut"
-                    Warn "  'opencode models' said: $ocModels2"
-                    Warn "  -> Check $OC_CONFIG_FILE for a config error, or reinstall OpenCode from"
-                    Warn "     https://opencode.ai and re-run this script."
+                    Warn "  Output of 'opencode models':"
+                    Warn "  $ocModels"
+                    Warn "  -> OpenCode is up to date, so check $OC_CONFIG_FILE for a config error."
                 }
             }
         } catch {
