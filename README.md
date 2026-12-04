@@ -38,8 +38,9 @@ models) until the real footprint has been validated by manual test.
 ### Media generation (runs on the host)
 
 The installer also sets up **image and video generation with MiniMax
-H3-Image / H3-Video** via an OpenCode plugin that registers a
-`generate_image`, a `cancel_image` and a `generate_video` tool — but the
+H3-Image / H3-Video** via an OpenCode plugin that registers
+`generate_image`, `cancel_image`, `upscale_image`, `review_image`,
+`generate_video` and `generate_3d` tools — but the
 models run **on the
 host MacBook**, not on your machine. The plugin submits a job to the host's
 image/video service over Tailscale, shows your queue position while you
@@ -62,7 +63,15 @@ works the same on Windows. `generate_image` can take one or more local
 reference images and the host will edit them; `generate_video` can animate
 a local keyframe image (as the first or last frame of the clip). Completed
 video clips also come down with a first-frame PNG you (or an agent with
-vision) can look at without the MP4. `upscale_image` runs Real-ESRGAN on
+vision) can look at without the MP4. **A video is a two-step decision**:
+`generate_video` takes `preview: true` for a ~15–30 min draft render on a
+half-size canvas (draft-grade sharpness by design — it's for approving
+motion, composition and identity-in-motion), and `review_image` lets any
+agent — even a text-only one — ask the host's vision model whether an
+image has artifacts or how closely a generated face matches a reference
+(0–10), in seconds instead of hours. The intended gate order for a clip:
+keyframe → `review_image` → your OK on the still → preview → your OK on
+the motion → full render. `upscale_image` runs Real-ESRGAN on
 the host (2x or 4x, saved to a new file). Ask for a **style** and the agent
 can apply a curated LoRA (anime, voxel, clay, outrun, outpaint, object
 removal, …) — the host publishes the current list with its use-when notes.

@@ -11,8 +11,9 @@
 #   1. Installs Tailscale            (brew install --cask tailscale)
 #   2. Installs OpenCode             (official installer, binary in ~/.opencode/bin)
 #   3. Installs two plugins: mtplx-session-headers (routing fixes) and
-#      mtplx-image-generation (`generate_image`, `cancel_image` and
-#      `generate_video` tools
+#      mtplx-image-generation (`generate_image`, `cancel_image`,
+#      `upscale_image`, `review_image`, `generate_video` and
+#      `generate_3d` tools
 #      that call the host's media job services — nothing model-related is
 #      installed on this machine)
 #   4. Writes ~/.config/opencode/opencode.jsonc so the MTPLX providers your key can use
@@ -1260,9 +1261,14 @@ export default Plugin.define({
         description:
           "Generate a short video clip (5 seconds, video + audio) with " +
           "MiniMax H3-Video, generated on the MTPLX host over the tailnet. " +
-          "Each run takes roughly 2.2-2.5 hours (plus queue time) — confirm " +
-          "with the user before firing one; it survives session restarts via " +
-          "the job id. Returns the path of the saved MP4.",
+          "Expensive: a full render takes roughly 1.5-2.5 h (plus queue " +
+          "time) — confirm with the user before firing one. Recommended " +
+          "gates before the full render: make a keyframe with generate_image, " +
+          "check it with review_image (or let the user approve it), then run " +
+          "this tool with `preview: true` (~15-30 min draft on a half-size " +
+          "canvas) to approve motion, composition and identity-in-motion. " +
+          "Survives session restarts via the job id. Returns the path of the " +
+          "saved MP4.",
         input: {
           type: "object",
           properties: {
@@ -1296,6 +1302,15 @@ export default Plugin.define({
               type: "integer",
               description: "Optional seed for reproducible output.",
             },
+            preview: {
+              type: "boolean",
+              description:
+                "Draft render on a half-size canvas (~15-30 min, still " +
+                "queues behind running jobs) to approve motion, gait and " +
+                "identity-in-motion before committing to the full render. " +
+                "Draft-grade sharpness is expected — approve the clip, not " +
+                "the pixels. Default false.",
+            },
             output_path: {
               type: "string",
               description:
@@ -1328,6 +1343,7 @@ export default Plugin.define({
               : "16x9",
           };
           if (Number.isInteger(input.seed)) body.seed = input.seed;
+          if (input.preview === true) body.preview = true;
 
           // Keyframe editing: inline the image as base64 for the host.
           if (typeof input.keyframe === "string" && input.keyframe.trim()) {
@@ -1437,6 +1453,8 @@ export default Plugin.define({
             content:
               `Video saved to ${outPath} (${status.duration || 5}s, ` +
               `${status.canvas || "16x9"}` +
+              (status.preview ? ", DRAFT preview: draft-grade sharpness " +
+               "is expected — this approves motion, not final quality" : "") +
               `${Number.isInteger(status.seed) ? `, seed ${status.seed}` : ""}). ` +
               (framePath
                 ? `First frame also saved to ${framePath} — read or attach ` +
@@ -1444,6 +1462,117 @@ export default Plugin.define({
                 : "") +
               "Tell the user where the video is; do not try to read the MP4 " +
               "as text. Powered by MiniMax-H3-Video.",
+          };
+        },
+      });
+
+      editor.add({
+        name: "review_image",
+        description:
+          "Review an image with the MTPLX host's vision model — gives you " +
+          "eyes when your own model cannot see images. Pass a file path (e.g. " +
+          "the path generate_image returned); optionally a second file as " +
+          "`reference` to also score likeness 0-10. Use it as the cheap gate " +
+          "before expensive work: review a keyframe (artifacts, likeness, " +
+          "usability) BEFORE firing an hours-long generate_video, or check " +
+          "the first frame a finished video left behind. The default rubric " +
+          "ends the reply with `VERDICT: ok|problem <detail>`; with a " +
+          "reference, `ARTIFACTS: ok|problem <detail>; LIKENESS: <0-10>`. " +
+          "Takes seconds to a couple of minutes (a cold vision bank on the " +
+          "host loads in minutes); it does not wait in the image queue.",
+        input: {
+          type: "object",
+          properties: {
+            image: {
+              type: "string",
+              description:
+                "Absolute path to the image to review; relative paths resolve " +
+                "from the home directory; ~ is expanded.",
+            },
+            reference: {
+              type: "string",
+              description:
+                "Optional absolute path to a reference image (e.g. a portrait " +
+                "the user provided); the review then also scores likeness 0-10.",
+            },
+            question: {
+              type: "string",
+              description:
+                "Optional review prompt replacing the default rubric " +
+                "(keep it short, e.g. 'does the sign text read HOTEL?').",
+            },
+          },
+          required: ["image"],
+          additionalProperties: false,
+        },
+        options: { codemode: false },
+        execute: async (input, context) => {
+          if (!installed) {
+            return {
+              content:
+                "Image review is not configured: this plugin still holds the " +
+                "__MTPLX_BASE__/__MTPLX_KEY__ placeholders. Run the MTPLX " +
+                "client installer, or edit " +
+                "~/.config/opencode/plugins/mtplx-image-generation/index.js " +
+                "and replace them with your host URL and mtr_ key.",
+            };
+          }
+          const resolveIn = (p) =>
+            path.resolve(
+              os.homedir(),
+              String(p).trim().replace(/^~/, os.homedir()),
+            );
+          const imgPath = resolveIn(input.image);
+          if (!existsSync(imgPath)) {
+            return { content: `Image not found: ${imgPath}` };
+          }
+          const body = {};
+          try {
+            body.image_base64 = (await inlineImage(imgPath)).data_base64;
+            if (typeof input.reference === "string" && input.reference.trim()) {
+              const refPath = resolveIn(input.reference);
+              if (!existsSync(refPath)) {
+                return { content: `Reference image not found: ${refPath}` };
+              }
+              body.reference_base64 = (await inlineImage(refPath)).data_base64;
+            }
+          } catch (e) {
+            return { content: String(e.message || e) };
+          }
+          if (typeof input.question === "string" && input.question.trim()) {
+            body.question = input.question.trim();
+          }
+          await context.progress({
+            status:
+              "Asking the MTPLX host's vision model to review the image " +
+              "(a cold vision bank takes a few minutes to load)…",
+          });
+          let out;
+          try {
+            const res = await request(`${IMG_API}/v1/review`, {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${KEY}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify(body),
+              signal: context.signal,
+            });
+            out = await res.json();
+          } catch (e) {
+            return {
+              content:
+                `Could not review the image on the MTPLX host (${IMG_API}): ` +
+                `${String(e).slice(0, 300)}. Check Tailscale is up and the ` +
+                "host's image service is running.",
+            };
+          }
+          return {
+            content:
+              `Vision review (${out.model}):\n${out.review}` +
+              (out.truncated
+                ? "\n(reply hit the token budget — retry with a shorter question)"
+                : ""),
           };
         },
       });
