@@ -166,7 +166,7 @@ except Exception:
     sys.exit(1)
 
 providers = cfg.get("providers", {})
-for pid in ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4"]:
+for pid in ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u"]:
     if pid in providers:
         settings = providers[pid].get("settings", {})
         base_url = settings.get("baseURL", "")
@@ -395,7 +395,7 @@ mkdir -p "$PLUGIN_DIR"
 cat > "$PLUGIN_DIR/index.js" <<'MTPLX_PLUGIN_INDEX'
 const mtplxProviderID = (input) =>
   input?.model?.providerID || input?.provider?.id;
-const mtplxProviderIDs = new Set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4"]);
+const mtplxProviderIDs = new Set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u"]);
 
 const mtplxInjectedOutputCap = 32000;
 const mtplxRequestedOutputHeader = "x-mtplx-max-response-tokens";
@@ -477,7 +477,7 @@ export default {
       event.headers["x-mtplx-session-id"] = String(event.sessionID);
       if (event.kind) event.headers["x-mtplx-request-kind"] = String(event.kind);
     };
-    for (const providerID of ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4"]) {
+    for (const providerID of ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u"]) {
       await ctx.session.hook("model.request", handler, { providerID });
     }
   }
@@ -1744,6 +1744,7 @@ for prefix, name, mid_key, display_key in [
     ("mtplx-flashnext", "MTPLX (Qwen3.8 Flash-Next 125B-A6B)","id",  "Qwen3.8-Flash-Next-MTPLX-Bare-Speed"),
     ("mtplx-sushi",     "MTPLX (Qwen3.8 Flash-Next Uncensored 125B-A6B)","id",  "Qwen3.8-Flash-Next-Uncensored-MLX-Sushi-mixed-3-4-8bit-BF16-SSDNgram"),
     ("mtplx-qwen4",     "MTPLX (Qwen4 35B-A3B)","id",  "Qwen4-35B-A3B-oQ6e"),
+    ("mtplx-qwen4u",    "MTPLX (Qwen4 35B-A3B Uncensored)","id",  "Qwen4-35B-A3B-MLX-4bit-Abliterated"),
 ]:
     p = model_map.get(prefix)
     if p is None:
@@ -1779,6 +1780,7 @@ CONTEXT = {
     "mtplx-flashnext": 98304,
     "mtplx-sushi": 262144,
     "mtplx-qwen4": 131072,
+    "mtplx-qwen4u": 131072,
 }
 
 def provider(pid, name, mid, display):
@@ -1820,7 +1822,7 @@ cfg["providers"] = providers
 cfg.setdefault("$schema", "https://opencode.ai/config.json")
 # Default model: Flash-Next when the key may use it, otherwise the first of the
 # others that it may. Subagents prefer the small 9B for speed.
-PREFERRED = ["mtplx-flashnext", "mtplx", "mtplx-inkling", "mtplx-sushi", "mtplx-qwen4", "mtplx-35b", "mtplx-27b"]
+PREFERRED = ["mtplx-flashnext", "mtplx", "mtplx-inkling", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-35b", "mtplx-27b"]
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
 if _default:
     cfg["model"] = f"{_default}/{provs[_default][1]}"
