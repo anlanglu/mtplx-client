@@ -2100,7 +2100,7 @@ CONTEXT = {
     "mtplx-sushi": 262144,
     "mtplx-qwen4": 458752,
     "mtplx-qwen4u": 458752,
-    "mtplx-qwen4ou": 458752,
+    "mtplx-qwen4ou": 262144,
 }
 
 def provider(pid, name, mid, display):
