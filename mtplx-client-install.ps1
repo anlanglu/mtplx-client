@@ -1497,13 +1497,17 @@ export default Plugin.define({
           "Generate a short video clip (5 seconds, video + audio) with " +
           "MiniMax H3-Video, generated on the MTPLX host over the tailnet. " +
           "Expensive: a full render takes roughly 1.5-2.5 h (plus queue " +
-          "time) — confirm with the user before firing one. Recommended " +
-          "gates before the full render: make a keyframe with generate_image, " +
-          "check it with review_image (or let the user approve it), then run " +
-          "this tool with `preview: true` (~15-30 min draft on a half-size " +
-          "canvas) to approve motion, composition and identity-in-motion. " +
-          "Survives session restarts via the job id. Returns the path of the " +
-          "saved MP4.",
+          "time). The render itself is hands-free: once submitted it runs on " +
+          "the host, survives session restarts via the job id, and the user " +
+          "never needs to babysit it. Recommended gates BEFORE the full " +
+          "render: make a keyframe with generate_image, check it with " +
+          "review_image (artifacts, likeness), then optionally `preview: " +
+          "true` (~15-30 min draft) to approve motion and identity-in-motion. " +
+          "If the user has pre-approved, or says 'just run it', run those " +
+          "gates yourself (decide from review_image's verdict) and report " +
+          "back at the end — do not wait at each one. Only ask the user " +
+          "mid-flow when the review verdict is bad and you need a new " +
+          "direction. Returns the path of the saved MP4.",
         input: {
           type: "object",
           properties: {

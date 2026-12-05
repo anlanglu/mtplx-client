@@ -71,7 +71,10 @@ agent — even a text-only one — ask the host's vision model whether an
 image has artifacts or how closely a generated face matches a reference
 (0–10), in seconds instead of hours. The intended gate order for a clip:
 keyframe → `review_image` → your OK on the still → preview → your OK on
-the motion → full render. `upscale_image` runs Real-ESRGAN on
+the motion → full render. Or say **"just run it"**: the agent then gates
+itself on `review_image`'s verdict, fires the render, and reports back —
+you are never anchored to the desk, the render runs on the host and
+survives your session closing (check on it later with the job id). `upscale_image` runs Real-ESRGAN on
 the host (2x or 4x, saved to a new file). Ask for a **style** and the agent
 can apply a curated LoRA (anime, voxel, clay, outrun, outpaint, object
 removal, …) — the host publishes the current list with its use-when notes.
