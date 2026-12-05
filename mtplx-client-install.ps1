@@ -194,7 +194,7 @@ if ($Update -and ((-not $Base) -or (-not $Key))) {
     if (Test-Path $OC_CONFIG_FILE) {
         Info "reading base + key from existing config ($OC_CONFIG_FILE)..."
         $jsonc = Get-Content -Raw -Path $OC_CONFIG_FILE
-        foreach ($pid0 in @('mtplx', 'mtplx-27b', 'mtplx-35b', 'mtplx-inkling', 'mtplx-flashnext', 'mtplx-sushi', 'mtplx-qwen4', 'mtplx-qwen4u')) {
+        foreach ($pid0 in @('mtplx', 'mtplx-27b', 'mtplx-35b', 'mtplx-inkling', 'mtplx-flashnext', 'mtplx-sushi', 'mtplx-qwen4', 'mtplx-qwen4u', 'mtplx-qwen4ou')) {
             # Find this provider, then take the first baseURL/apiKey after it:
             # "settings" comes before the (deeply nested) "models", and the
             # baseURL must end in /<provider>/v1 so we never read a neighbour's.
@@ -639,7 +639,7 @@ if (Test-Path $PLUGIN_INDEX) {
     @"
 const mtplxProviderID = (input) =>
   input?.model?.providerID || input?.provider?.id;
-const mtplxProviderIDs = new Set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u"]);
+const mtplxProviderIDs = new Set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou"]);
 
 const mtplxInjectedOutputCap = 32000;
 const mtplxRequestedOutputHeader = "x-mtplx-max-response-tokens";
@@ -722,7 +722,7 @@ export default {
       event.headers["x-mtplx-session-id"] = String(event.sessionID);
       if (event.kind) event.headers["x-mtplx-request-kind"] = String(event.kind);
     };
-    for (const providerID of ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u"]) {
+    for (const providerID of ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou"]) {
       await ctx.session.hook("model.request", handler, { providerID });
     }
   }
@@ -2141,6 +2141,7 @@ for prefix, name, display_key in [
     ("mtplx-sushi",     "MTPLX (Qwen3.8 Flash-Next Uncensored 125B-A6B)","Qwen3.8-Flash-Next-Uncensored-MLX-Sushi-mixed-3-4-8bit-BF16-SSDNgram"),
     ("mtplx-qwen4",     "MTPLX (Qwen4 35B-A3B)","Qwen4-35B-A3B-oQ6e"),
     ("mtplx-qwen4u",    "MTPLX (Qwen4 35B-A3B Uncensored)","Qwen4-35B-A3B-MLX-4bit-Abliterated"),
+    ("mtplx-qwen4ou",   "MTPLX (Qwen4 35B-A3B OpenUncensored)","Qwen4-35B-A3B-Uncensored-oQ6e-mtp"),
 ]:
     p = model_map.get(prefix)
     if p is None:
@@ -2182,6 +2183,7 @@ CONTEXT = {
     "mtplx-sushi": 262144,
     "mtplx-qwen4": 458752,
     "mtplx-qwen4u": 458752,
+    "mtplx-qwen4ou": 458752,
 }
 
 def provider(pid, name, mid, display):
@@ -2224,7 +2226,7 @@ cfg["providers"] = providers
 cfg.setdefault("$schema", "https://opencode.ai/config.json")
 # Default model: Flash-Next when the key may use it, otherwise the first of the
 # others that it may. Subagents prefer the small 9B for speed.
-PREFERRED = ["mtplx-flashnext", "mtplx", "mtplx-inkling", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-35b", "mtplx-27b"]
+PREFERRED = ["mtplx-flashnext", "mtplx", "mtplx-inkling", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-35b", "mtplx-27b"]
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
 if _default:
     cfg["model"] = f"{_default}/{provs[_default][1]}"
