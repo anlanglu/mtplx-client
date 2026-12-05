@@ -653,7 +653,7 @@ export async function setupResumable(ctx, providerIDs) {
 MTPLX_PLUGIN_RESUMABLE
 sed -i '' "s|__MTPLX_BASE__|${BASE}|g" "$PLUGIN_DIR/resumable.js"
 sed -i '' "s|__MTPLX_KEY__|${KEY}|g" "$PLUGIN_DIR/resumable.js"
-if grep -q '__MTPLX_' "$PLUGIN_DIR/resumable.js"; then
+if grep -qE '__MTPLX_(BASE|KEY)__' "$PLUGIN_DIR/resumable.js"; then
   warn "could not fill in the resumable-chat plugin placeholders; /resumable will say it is not set up."
 fi
 

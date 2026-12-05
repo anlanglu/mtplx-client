@@ -904,7 +904,7 @@ export async function setupResumable(ctx, providerIDs) {
 
 '@
     $resumable = $resumable.Replace("__MTPLX_BASE__", $Base).Replace("__MTPLX_KEY__", $Key)
-    if ($resumable -match '__MTPLX_') {
+    if ($resumable -match '__MTPLX_(BASE|KEY)__') {
         Warn "could not fill in the resumable-chat plugin placeholders; /resumable will say it is not set up."
     }
     Set-Content -Path $PLUGIN_RESUMABLE -Value $resumable -Encoding UTF8
