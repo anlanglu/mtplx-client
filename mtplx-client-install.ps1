@@ -2176,8 +2176,8 @@ CONTEXT = {
     "mtplx-inkling": 196608,
     "mtplx-flashnext": 98304,
     "mtplx-sushi": 262144,
-    "mtplx-qwen4": 131072,
-    "mtplx-qwen4u": 131072,
+    "mtplx-qwen4": 393216,
+    "mtplx-qwen4u": 458752,
 }
 
 def provider(pid, name, mid, display):
