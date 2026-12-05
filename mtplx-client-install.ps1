@@ -517,6 +517,13 @@ function Install-OpenCodeZip {
     }
 }
 
+# npm also installs an extensionless Unix shell launcher. PowerShell may discover
+# it as an Application, but cannot execute it. Only return Windows launchers.
+function Resolve-OpenCodeCommands {
+    Get-Command opencode -CommandType Application, ExternalScript -All -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -and [IO.Path]::GetExtension($_.Source) -in @('.exe', '.cmd', '.bat', '.ps1') }
+}
+
 # Bring every OpenCode on this machine up to the newest release. A plain .exe is
 # replaced in place from the official zip (`opencode upgrade` cannot update it:
 # "installation method not found"); anything else (npm shim, ...) gets
@@ -527,7 +534,7 @@ function Update-OpenCode {
     $Tag = if ($Release) { $Release.Version } else { "" }
     $want = Get-SemVer $Tag
     $exes = @()
-    foreach ($c in @(Get-Command opencode -All -ErrorAction SilentlyContinue)) {
+    foreach ($c in @(Resolve-OpenCodeCommands)) {
         if ($c.Source) { $exes += [string]$c.Source }
     }
     if ((Test-Path $OC_BIN) -and ($exes -notcontains $OC_BIN)) { $exes += $OC_BIN }
@@ -571,7 +578,7 @@ function Update-OpenCode {
     }
 
     # Which one does a new terminal run? Say so if it is still old.
-    $first = Get-Command opencode -ErrorAction SilentlyContinue | Select-Object -First 1
+    $first = Resolve-OpenCodeCommands | Select-Object -First 1
     if ($first) {
         $fv = Get-SemVer ((& $first.Source --version 2>&1 | Out-String))
         Info "'opencode' in a new terminal runs $($first.Source) (version $fv)"
@@ -588,7 +595,7 @@ if ($SkipOpencode) {
 } else {
     Step "2/5  Install OpenCode"
 
-    $ocOnPath = Get-Command opencode -ErrorAction SilentlyContinue
+    $ocOnPath = Resolve-OpenCodeCommands | Select-Object -First 1
     $ocRel = Get-OpenCodeRelease (Get-OpenCodeArch)
     if ($ocRel) { Info "Newest OpenCode release: $($ocRel.Version)" }
     if ((Test-Path $OC_BIN) -or $ocOnPath) {
@@ -2652,7 +2659,7 @@ if ($NoVerify) {
     $ocExe = $null
     if (Test-Path $OC_BIN) { $ocExe = $OC_BIN }
     else {
-        $ocCmd = Get-Command opencode -ErrorAction SilentlyContinue
+        $ocCmd = Resolve-OpenCodeCommands | Select-Object -First 1
         if ($ocCmd) { $ocExe = $ocCmd.Source }
     }
     if ($ocExe) {
