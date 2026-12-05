@@ -95,6 +95,29 @@ the host builds a textured GLB with **Microsoft TRELLIS.2-4B**
 installer with `--update` (`-Update` on Windows) to pick the tool up. Weights
 are MIT-licensed code plus the DINOv3 license; the host admin has accepted it.
 
+### Resumable chat (opt-in, inside OpenCode)
+
+A reply normally lives and dies with your connection: if your laptop sleeps or
+the network blips, OpenCode retries the request and the host starts the reply
+over. Turn on **resumable chat** and the host keeps writing the reply while you
+are gone, and OpenCode picks it up when it reconnects. It is off by default and
+is switched from inside OpenCode, not in the OpenCode config:
+
+| In OpenCode | What it does |
+|---|---|
+| `/resumable on` / `off` / `status` | turn it on or off (off = exactly as before) |
+| Esc | stops the reply on the host at once (OpenCode reports a user interrupt and the plugin sends an explicit cancel) |
+| `/background` | "I am stepping away": the reply being written finishes on the host even if you are gone more than 2 minutes |
+
+Without Esc or `/background`, a drop gets a 2-minute window to reconnect; if you
+do not come back the host cancels the reply and frees the model for others.
+Every reply is locked to your key the moment it finishes and deleted 15 minutes
+after OpenCode has received it (2 hours if it never did); see the website's
+*Privacy & security* tab. The commands confirm by printing a `[mtplx]` message in
+the conversation; OpenCode shows it in an error-styled box, nothing is wrong.
+The switch is the file `~/.mtplx/client-state.json`. Needs OpenCode 2.x with the
+current plugin API (the installer's `--update` installs it).
+
 ## Prerequisites
 
 1. **Tailscale access** — your machine must be in the host's tailnet. The
