@@ -2224,9 +2224,9 @@ for pid in [p for p in providers if p in CONTEXT and p not in provs]:
 cfg["providers"] = providers
 
 cfg.setdefault("$schema", "https://opencode.ai/config.json")
-# Default model: Flash-Next when the key may use it, otherwise the first of the
+# Default model: Qwen4 when the key may use it, otherwise the first of the
 # others that it may. Subagents prefer the small 9B for speed.
-PREFERRED = ["mtplx-flashnext", "mtplx", "mtplx-inkling", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-35b", "mtplx-27b"]
+PREFERRED = ["mtplx-qwen4", "mtplx-flashnext", "mtplx", "mtplx-inkling", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-35b", "mtplx-27b"]
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
 if _default:
     cfg["model"] = f"{_default}/{provs[_default][1]}"
