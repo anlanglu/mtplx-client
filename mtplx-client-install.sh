@@ -84,7 +84,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-04-1720"
+INSTALLER_VERSION="2026-12-04-1945"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -1794,7 +1794,24 @@ fi
 # Generate/merge the config in Python (handles JSONC comments + trailing commas).
 # Discovers model IDs from the host at install time via /router/models (no auth).
 python3 - "$BASE" "$KEY" "$PLUGIN_DIR" "$CONFIG" "$FRESH" "$IMAGE_PLUGIN_DIR" "$SKIP_IMG" <<'MTPLX_CFG'
-import json, os, sys, urllib.request, urllib.error
+import json, os, sys, urllib.request, urllib.error, subprocess
+
+def http_get(url, headers=None, timeout=15):
+    """GET url, return body bytes. python.org builds of Python on macOS ship no CA
+    bundle, so urllib fails with CERTIFICATE_VERIFY_FAILED on the host's Tailscale
+    certificate. curl uses the system keychain, so fall back to it."""
+    try:
+        req = urllib.request.Request(url, headers=headers or {})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except Exception as exc:
+        if "CERTIFICATE_VERIFY_FAILED" not in str(exc):
+            raise
+        cmd = ["curl", "-fsS", "-m", str(timeout)]
+        for k, v in (headers or {}).items():
+            cmd += ["-H", f"{k}: {v}"]
+        cmd.append(url)
+        return subprocess.run(cmd, check=True, capture_output=True).stdout
 
 base, key, plugin_path, cfg_path, fresh_s, image_plugin_path, skip_img = sys.argv[1:8]
 fresh = fresh_s == "1"   # argv strings are truthy in Python; parse explicitly
@@ -1806,9 +1823,7 @@ base = base.rstrip("/")
 def fetch_models():
     url = f"{base}/router/models"
     try:
-        req = urllib.request.Request(url)
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read())
+        return json.loads(http_get(url))
     except Exception as exc:
         print(f"ERROR: cannot reach {url}: {exc}", file=sys.stderr)
         print("The host is not reachable — model IDs cannot be discovered.", file=sys.stderr)
@@ -1890,9 +1905,7 @@ for prefix, name, mid_key, display_key in [
 # every published model rather than writing an empty config.
 def allowed_ids():
     try:
-        req = urllib.request.Request(f"{base}/v1/models", headers={"Authorization": f"Bearer {key}"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read()).get("data") or []
+        data = json.loads(http_get(f"{base}/v1/models", {"Authorization": f"Bearer {key}"})).get("data") or []
         return {m.get("id") for m in data if m.get("id")} or None
     except Exception:
         return None
