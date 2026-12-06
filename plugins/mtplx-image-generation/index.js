@@ -97,7 +97,8 @@ const cancelJob = async (api, jobId, signal) =>
 // and usage logging keep working), tagged with x-mtplx-purpose so the stats
 // page keeps it out of human request counts. It prefers the model the
 // conversation itself is on — already loaded, so no eviction and the fastest
-// answer — and falls back to the 9B. Any failure, refusal, runaway thinking
+// answer — and falls back to Qwen4 35B-A3B (unrestricted: every key may use it;
+// the 9B it used before is retired). Any failure, refusal, runaway thinking
 // or slowness (cold model) falls back silently to the original prompt.
 const ENHANCE_TIMEOUT_MS = 25000;
 const ENHANCE_SYSTEM =
@@ -143,11 +144,11 @@ const enhancePrompt = async (prompt, signal, edit = false, sessionModel = "") =>
     try {
       const table = (await routerModelTable(both)) || [];
       // Prefer the conversation's own model when it lives on this router
-      // (resident, no memory shuffle), then the 9B (which fits beside an
-      // image job's lease). Anything else on this machine is not asked.
+      // (resident, no memory shuffle), then Qwen4 35B-A3B (unrestricted, so it
+      // works for every key). Anything else on this machine is not asked.
       const wanted = table.find((p) => p.id === sessionModel) ||
-        table.find((p) => p.prefix === "mtplx" && /9b/i.test(p.id)) ||
-        { prefix: "mtplx", id: "mtplx-qwen35-9b-optimized-speed" };
+        table.find((p) => p.prefix === "mtplx-qwen4") ||
+        { prefix: "mtplx-qwen4", id: "mtplx-qwen4-35b-a3b" };
       const res = await fetch(`${BASE}/${wanted.prefix}/v1/chat/completions`, {
         method: "POST",
         headers: {
@@ -426,7 +427,7 @@ export default Plugin.define({
           }
           if (references.length) body.references = references;
 
-          // Opt-in prompt enhancement (9B via the router, user's key). Any
+          // Opt-in prompt enhancement (session model or Qwen4 via the router, user's key). Any
           // failure or slowness falls back silently to the original prompt.
           let enhanceNote = "";
           if (input.enhance_prompt === true) {

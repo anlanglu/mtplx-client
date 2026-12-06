@@ -1024,7 +1024,8 @@ const cancelJob = async (api, jobId, signal) =>
 // and usage logging keep working), tagged with x-mtplx-purpose so the stats
 // page keeps it out of human request counts. It prefers the model the
 // conversation itself is on — already loaded, so no eviction and the fastest
-// answer — and falls back to the 9B. Any failure, refusal, runaway thinking
+// answer — and falls back to Qwen4 35B-A3B (unrestricted: every key may use it;
+// the 9B it used before is retired). Any failure, refusal, runaway thinking
 // or slowness (cold model) falls back silently to the original prompt.
 const ENHANCE_TIMEOUT_MS = 25000;
 const ENHANCE_SYSTEM =
@@ -1070,11 +1071,11 @@ const enhancePrompt = async (prompt, signal, edit = false, sessionModel = "") =>
     try {
       const table = (await routerModelTable(both)) || [];
       // Prefer the conversation's own model when it lives on this router
-      // (resident, no memory shuffle), then the 9B (which fits beside an
-      // image job's lease). Anything else on this machine is not asked.
+      // (resident, no memory shuffle), then Qwen4 35B-A3B (unrestricted, so it
+      // works for every key). Anything else on this machine is not asked.
       const wanted = table.find((p) => p.id === sessionModel) ||
-        table.find((p) => p.prefix === "mtplx" && /9b/i.test(p.id)) ||
-        { prefix: "mtplx", id: "mtplx-qwen35-9b-optimized-speed" };
+        table.find((p) => p.prefix === "mtplx-qwen4") ||
+        { prefix: "mtplx-qwen4", id: "mtplx-qwen4-35b-a3b" };
       const res = await fetch(`${BASE}/${wanted.prefix}/v1/chat/completions`, {
         method: "POST",
         headers: {
@@ -1353,7 +1354,7 @@ export default Plugin.define({
           }
           if (references.length) body.references = references;
 
-          // Opt-in prompt enhancement (9B via the router, user's key). Any
+          // Opt-in prompt enhancement (session model or Qwen4 via the router, user's key). Any
           // failure or slowness falls back silently to the original prompt.
           let enhanceNote = "";
           if (input.enhance_prompt === true) {
@@ -2574,13 +2575,17 @@ for pid in [p for p in providers if p in CONTEXT and p not in provs]:
 cfg["providers"] = providers
 
 cfg.setdefault("$schema", "https://opencode.ai/config.json")
-# Default model: Qwen4 when the key may use it, otherwise the first of the
-# others that it may. Subagents prefer the small 9B for speed.
-PREFERRED = ["mtplx-qwen4", "mtplx-flashnext", "mtplx", "mtplx-inkling", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx-35b", "mtplx-27b"]
+# Default model: Qwen4 OpenUncensored when the key may use it (restricted class), else
+# Qwen4 35B-A3B (unrestricted: every key), else the first model the key may use. Retired
+# models (9B, Flash-Next, Flash-Next Uncensored, Qwen4 Uncensored, 27B, 35B) come last:
+# only the admin key still sees them. Subagents use the same model as the main agent, so
+# they share the loaded weights instead of loading a second model.
+PREFERRED = ["mtplx-qwen4ou", "mtplx-qwen4", "mtplx-qwen4ou8", "mtplx-inkling",
+             "mtplx-qwen4u", "mtplx-sushi", "mtplx-flashnext", "mtplx", "mtplx-35b", "mtplx-27b"]
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
 if _default:
     cfg["model"] = f"{_default}/{provs[_default][1]}"
-_sub = "mtplx" if "mtplx" in provs else _default
+_sub = _default
 cfg["compaction"] = {"auto": True, "buffer": "25%"}
 if _sub:
     _sub_model = f"{_sub}/{provs[_sub][1]}"
@@ -2653,17 +2658,17 @@ try {
         $fallback = @"
 {
   "providers": {
-    "mtplx": {
-      "name": "MTPLX (Qwen3.5 9B)",
+    "mtplx-qwen4": {
+      "name": "MTPLX (Qwen4 35B-A3B)",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
-        "baseURL": "$Base/mtplx/v1",
+        "baseURL": "$Base/mtplx-qwen4/v1",
         "apiKey": "$Key"
       },
       "models": {
-        "mtplx-qwen35-9b-optimized-speed": {
-          "name": "Qwen3.5-9B-MTPLX-Optimized-Speed",
-          "limit": {"context": 131072, "output": 16384}
+        "mtplx-qwen4-35b-a3b": {
+          "name": "Qwen4 35B-A3B",
+          "limit": {"context": 458752, "output": 16384}
         }
       }
     }
@@ -2900,8 +2905,8 @@ if ($NoVerify) {
     Write-Output "All done. Next:"
     Write-Output "  1. Open a new terminal (so OpenCode is on PATH), then in any project:"
     Write-Output "         opencode"
-    Write-Output "  2. It starts on MTPLX Flash-Next (or the first model your key allows);"
-    Write-Output "     switch with /models, subagents run on 9B."
+    Write-Output "  2. It starts on Qwen4 OpenUncensored (Qwen4 35B-A3B if your key does not"
+    Write-Output "     have the restricted class); switch with /models."
     Write-Output "  3. Ask it to generate an image (generate_image, ~1 min) or a"
     Write-Output "     5-second clip (generate_video, ~2.5 h on the host — confirm"
     Write-Output "     before firing one; the tool waits and saves the MP4 locally)."
@@ -2909,7 +2914,7 @@ if ($NoVerify) {
     Info "Your API key and the host URL live in $OC_CONFIG_FILE"
     Info "Re-run this script any time to re-verify or repair the setup."
     Write-Output ""
-    Info "If you see 503 errors on the first Flash-Next request, that's normal"
-    Info "(it loads ~99 GB and evicts other models). Subsequent requests will be fast."
+    Info "If you see a 503 on the first request after a model was idle, that's normal"
+    Info "(it is loading, about 54 GB for Qwen4 OpenUncensored). Later requests are fast."
     Write-Output ""
 }

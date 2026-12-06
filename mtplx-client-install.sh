@@ -781,7 +781,8 @@ const cancelJob = async (api, jobId, signal) =>
 // and usage logging keep working), tagged with x-mtplx-purpose so the stats
 // page keeps it out of human request counts. It prefers the model the
 // conversation itself is on — already loaded, so no eviction and the fastest
-// answer — and falls back to the 9B. Any failure, refusal, runaway thinking
+// answer — and falls back to Qwen4 35B-A3B (unrestricted: every key may use it;
+// the 9B it used before is retired). Any failure, refusal, runaway thinking
 // or slowness (cold model) falls back silently to the original prompt.
 const ENHANCE_TIMEOUT_MS = 25000;
 const ENHANCE_SYSTEM =
@@ -827,11 +828,11 @@ const enhancePrompt = async (prompt, signal, edit = false, sessionModel = "") =>
     try {
       const table = (await routerModelTable(both)) || [];
       // Prefer the conversation's own model when it lives on this router
-      // (resident, no memory shuffle), then the 9B (which fits beside an
-      // image job's lease). Anything else on this machine is not asked.
+      // (resident, no memory shuffle), then Qwen4 35B-A3B (unrestricted, so it
+      // works for every key). Anything else on this machine is not asked.
       const wanted = table.find((p) => p.id === sessionModel) ||
-        table.find((p) => p.prefix === "mtplx" && /9b/i.test(p.id)) ||
-        { prefix: "mtplx", id: "mtplx-qwen35-9b-optimized-speed" };
+        table.find((p) => p.prefix === "mtplx-qwen4") ||
+        { prefix: "mtplx-qwen4", id: "mtplx-qwen4-35b-a3b" };
       const res = await fetch(`${BASE}/${wanted.prefix}/v1/chat/completions`, {
         method: "POST",
         headers: {
@@ -1110,7 +1111,7 @@ export default Plugin.define({
           }
           if (references.length) body.references = references;
 
-          // Opt-in prompt enhancement (9B via the router, user's key). Any
+          // Opt-in prompt enhancement (session model or Qwen4 via the router, user's key). Any
           // failure or slowness falls back silently to the original prompt.
           let enhanceNote = "";
           if (input.enhance_prompt === true) {
@@ -2310,13 +2311,17 @@ for pid in [p for p in providers if p in CONTEXT and p not in provs]:
 cfg["providers"] = providers
 
 cfg.setdefault("$schema", "https://opencode.ai/config.json")
-# Default model: Qwen4 when the key may use it, otherwise the first of the
-# others that it may. Subagents prefer the small 9B for speed.
-PREFERRED = ["mtplx-qwen4", "mtplx-flashnext", "mtplx", "mtplx-inkling", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx-35b", "mtplx-27b"]
+# Default model: Qwen4 OpenUncensored when the key may use it (restricted class), else
+# Qwen4 35B-A3B (unrestricted: every key), else the first model the key may use. Retired
+# models (9B, Flash-Next, Flash-Next Uncensored, Qwen4 Uncensored, 27B, 35B) come last:
+# only the admin key still sees them. Subagents use the same model as the main agent, so
+# they share the loaded weights instead of loading a second model.
+PREFERRED = ["mtplx-qwen4ou", "mtplx-qwen4", "mtplx-qwen4ou8", "mtplx-inkling",
+             "mtplx-qwen4u", "mtplx-sushi", "mtplx-flashnext", "mtplx", "mtplx-35b", "mtplx-27b"]
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
 if _default:
     cfg["model"] = f"{_default}/{provs[_default][1]}"
-_sub = "mtplx" if "mtplx" in provs else _default
+_sub = _default
 cfg["compaction"] = {"auto": True, "buffer": "25%"}
 if _sub:
     _sub_model = f"{_sub}/{provs[_sub][1]}"
@@ -2541,7 +2546,7 @@ say ""
 say "All done. Next:"
 say "  1. Open a new terminal (so OpenCode is on PATH), then in any project:"
 say "         opencode"
-say "  2. It starts on MTPLX Flash-Next (or the first model your key allows); switch with /models, subagents run on 9B."
+say "  2. It starts on Qwen4 OpenUncensored (Qwen4 35B-A3B if your key does not have the restricted class); switch with /models."
 say "  3. You can also ask it to generate an image (generate_image, ~1 min) or"
 say "     a 5-second clip (generate_video, ~2.5 h on the host — confirm before"
 say "     firing one; the tool waits and saves the MP4 locally)."
