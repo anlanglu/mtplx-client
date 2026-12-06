@@ -84,7 +84,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-05-0900"
+INSTALLER_VERSION="2026-12-05-2008"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -167,7 +167,7 @@ except Exception:
     sys.exit(1)
 
 providers = cfg.get("providers", {})
-for pid in ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou"]:
+for pid in ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8"]:
     if pid in providers:
         settings = providers[pid].get("settings", {})
         base_url = settings.get("baseURL", "")
@@ -396,7 +396,7 @@ mkdir -p "$PLUGIN_DIR"
 cat > "$PLUGIN_DIR/index.js" <<'MTPLX_PLUGIN_INDEX'
 const mtplxProviderID = (input) =>
   input?.model?.providerID || input?.provider?.id;
-const mtplxProviderIDs = new Set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou"]);
+const mtplxProviderIDs = new Set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8"]);
 
 const mtplxInjectedOutputCap = 32000;
 const mtplxRequestedOutputHeader = "x-mtplx-max-response-tokens";
@@ -470,7 +470,7 @@ cat > "$PLUGIN_DIR/server.js" <<'MTPLX_PLUGIN_SERVER'
 // No prompt, tool-schema or generation-option rewriting belongs here.
 import { MTPLXSessionHeaders } from "./index.js";
 import { setupResumable } from "./resumable.js";
-const providerIDs = ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou"];
+const providerIDs = ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8"];
 export default {
   id: "mtplx.session-headers",
   server: MTPLXSessionHeaders,
@@ -2066,6 +2066,7 @@ for prefix, name, mid_key, display_key in [
     ("mtplx-qwen4",     "MTPLX (Qwen4 35B-A3B)","id",  "Qwen4-35B-A3B-oQ6e"),
     ("mtplx-qwen4u",    "MTPLX (Qwen4 35B-A3B Uncensored)","id",  "Qwen4-35B-A3B-MLX-4bit-Abliterated"),
     ("mtplx-qwen4ou",   "MTPLX (Qwen4 35B-A3B OpenUncensored)","id",  "Qwen4-35B-A3B-Uncensored-oQ6e-mtp"),
+    ("mtplx-qwen4ou8",  "MTPLX (Qwen4 35B-A3B OpenUncensored 8-bit)","id",  "Qwen4-35B-A3B-Uncensored-oQ8e-mtp"),
 ]:
     p = model_map.get(prefix)
     if p is None:
@@ -2101,6 +2102,7 @@ CONTEXT = {
     "mtplx-qwen4": 458752,
     "mtplx-qwen4u": 458752,
     "mtplx-qwen4ou": 458752,
+    "mtplx-qwen4ou8": 458752,
 }
 
 def provider(pid, name, mid, display):
@@ -2142,7 +2144,7 @@ cfg["providers"] = providers
 cfg.setdefault("$schema", "https://opencode.ai/config.json")
 # Default model: Qwen4 when the key may use it, otherwise the first of the
 # others that it may. Subagents prefer the small 9B for speed.
-PREFERRED = ["mtplx-qwen4", "mtplx-flashnext", "mtplx", "mtplx-inkling", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-35b", "mtplx-27b"]
+PREFERRED = ["mtplx-qwen4", "mtplx-flashnext", "mtplx", "mtplx-inkling", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx-35b", "mtplx-27b"]
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
 if _default:
     cfg["model"] = f"{_default}/{provs[_default][1]}"

@@ -195,7 +195,7 @@ if ($Update -and ((-not $Base) -or (-not $Key))) {
     if (Test-Path $OC_CONFIG_FILE) {
         Info "reading base + key from existing config ($OC_CONFIG_FILE)..."
         $jsonc = Get-Content -Raw -Path $OC_CONFIG_FILE
-        foreach ($pid0 in @('mtplx', 'mtplx-27b', 'mtplx-35b', 'mtplx-inkling', 'mtplx-flashnext', 'mtplx-sushi', 'mtplx-qwen4', 'mtplx-qwen4u', 'mtplx-qwen4ou')) {
+        foreach ($pid0 in @('mtplx', 'mtplx-27b', 'mtplx-35b', 'mtplx-inkling', 'mtplx-flashnext', 'mtplx-sushi', 'mtplx-qwen4', 'mtplx-qwen4u', 'mtplx-qwen4ou', 'mtplx-qwen4ou8')) {
             # Find this provider, then take the first baseURL/apiKey after it:
             # "settings" comes before the (deeply nested) "models", and the
             # baseURL must end in /<provider>/v1 so we never read a neighbour's.
@@ -646,7 +646,7 @@ if ($true) {
     @"
 const mtplxProviderID = (input) =>
   input?.model?.providerID || input?.provider?.id;
-const mtplxProviderIDs = new Set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou"]);
+const mtplxProviderIDs = new Set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8"]);
 
 const mtplxInjectedOutputCap = 32000;
 const mtplxRequestedOutputHeader = "x-mtplx-max-response-tokens";
@@ -721,7 +721,7 @@ export default MTPLXSessionHeaders;
 // No prompt, tool-schema or generation-option rewriting belongs here.
 import { MTPLXSessionHeaders } from "./index.js";
 import { setupResumable } from "./resumable.js";
-const providerIDs = ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou"];
+const providerIDs = ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8"];
 export default {
   id: "mtplx.session-headers",
   server: MTPLXSessionHeaders,
@@ -2322,6 +2322,7 @@ for prefix, name, display_key in [
     ("mtplx-qwen4",     "MTPLX (Qwen4 35B-A3B)","Qwen4-35B-A3B-oQ6e"),
     ("mtplx-qwen4u",    "MTPLX (Qwen4 35B-A3B Uncensored)","Qwen4-35B-A3B-MLX-4bit-Abliterated"),
     ("mtplx-qwen4ou",   "MTPLX (Qwen4 35B-A3B OpenUncensored)","Qwen4-35B-A3B-Uncensored-oQ6e-mtp"),
+    ("mtplx-qwen4ou8",  "MTPLX (Qwen4 35B-A3B OpenUncensored 8-bit)","Qwen4-35B-A3B-Uncensored-oQ8e-mtp"),
 ]:
     p = model_map.get(prefix)
     if p is None:
@@ -2364,6 +2365,7 @@ CONTEXT = {
     "mtplx-qwen4": 458752,
     "mtplx-qwen4u": 458752,
     "mtplx-qwen4ou": 458752,
+    "mtplx-qwen4ou8": 458752,
 }
 
 def provider(pid, name, mid, display):
@@ -2406,7 +2408,7 @@ cfg["providers"] = providers
 cfg.setdefault("$schema", "https://opencode.ai/config.json")
 # Default model: Qwen4 when the key may use it, otherwise the first of the
 # others that it may. Subagents prefer the small 9B for speed.
-PREFERRED = ["mtplx-qwen4", "mtplx-flashnext", "mtplx", "mtplx-inkling", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-35b", "mtplx-27b"]
+PREFERRED = ["mtplx-qwen4", "mtplx-flashnext", "mtplx", "mtplx-inkling", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx-35b", "mtplx-27b"]
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
 if _default:
     cfg["model"] = f"{_default}/{provs[_default][1]}"
