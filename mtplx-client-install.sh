@@ -1660,31 +1660,34 @@ export default Plugin.define({
       editor.add({
         name: "review_image",
         description:
-          "Review an image with the MTPLX host's vision model — gives you " +
-          "eyes when your own model cannot see images. Pass a file path (e.g. " +
-          "the path generate_image returned); optionally a second file as " +
-          "`reference` to also score likeness 0-10. Use it as the cheap gate " +
-          "before expensive work: review a keyframe (artifacts, likeness, " +
-          "usability) BEFORE firing an hours-long generate_video, or check " +
-          "the first frame a finished video left behind. The default rubric " +
-          "ends the reply with `VERDICT: ok|problem <detail>`; with a " +
-          "reference, `ARTIFACTS: ok|problem <detail>; LIKENESS: <0-10>`. " +
-          "Takes seconds to a couple of minutes (a cold vision bank on the " +
-          "host loads in minutes); it does not wait in the image queue.",
+          "Have one of the MTPLX host's vision models look at an image and write a review. " +
+          "Use it when your current model cannot see images, or for the standard keyframe " +
+          "check before expensive work: review a keyframe (artifacts, likeness, usability) " +
+          "BEFORE firing an hours-long generate_video, or check the first frame a finished " +
+          "video left behind. (If your current model can see images, you can also just look " +
+          "at the file yourself.) Pass a local file path, or a ComfyUI result/upload handle " +
+          "(job:<id>/<file>, upload:<id>/<file>) as-is: no download needed. Optionally a " +
+          "second image as `reference` to also score likeness 0-10. The default rubric ends " +
+          "the reply with `VERDICT: ok|problem <detail>`; with a reference, " +
+          "`ARTIFACTS: ok|problem <detail>; LIKENESS: <0-10>`. The host uses a vision model " +
+          "that is already loaded when it can, so it is usually quick; a cold load takes up to " +
+          "a minute or two. Asking the same review twice within 10 minutes returns the first " +
+          "answer, so do not send duplicates. It does not wait in the image queue.",
         input: {
           type: "object",
           properties: {
             image: {
               type: "string",
               description:
-                "Absolute path to the image to review; relative paths resolve " +
-                "from the home directory; ~ is expanded.",
+                "The image to review: an absolute path (relative paths resolve from the " +
+                "home directory; ~ is expanded), or a ComfyUI handle job:<id>/<file> / " +
+                "upload:<id>/<file> exactly as the comfyui tools returned it.",
             },
             reference: {
               type: "string",
               description:
-                "Optional absolute path to a reference image (e.g. a portrait " +
-                "the user provided); the review then also scores likeness 0-10.",
+                "Optional reference image (e.g. a portrait the user provided), as a path or " +
+                "a handle; the review then also scores likeness 0-10.",
             },
             question: {
               type: "string",
@@ -1713,19 +1716,29 @@ export default Plugin.define({
               os.homedir(),
               String(p).trim().replace(/^~/, os.homedir()),
             );
-          const imgPath = resolveIn(input.image);
-          if (!existsSync(imgPath)) {
-            return { content: `Image not found: ${imgPath}` };
-          }
+          // A ComfyUI result or upload stays on the host: send the handle, not the bytes.
+          const isHandle = (v) => COMFY_HANDLE.test(String(v || "").trim());
           const body = {};
           try {
-            body.image_base64 = (await inlineImage(imgPath)).data_base64;
-            if (typeof input.reference === "string" && input.reference.trim()) {
-              const refPath = resolveIn(input.reference);
-              if (!existsSync(refPath)) {
-                return { content: `Reference image not found: ${refPath}` };
+            if (isHandle(input.image)) {
+              body.image_handle = String(input.image).trim();
+            } else {
+              const imgPath = resolveIn(input.image);
+              if (!existsSync(imgPath)) {
+                return { content: `Image not found: ${imgPath}` };
               }
-              body.reference_base64 = (await inlineImage(refPath)).data_base64;
+              body.image_base64 = (await inlineImage(imgPath)).data_base64;
+            }
+            if (typeof input.reference === "string" && input.reference.trim()) {
+              if (isHandle(input.reference)) {
+                body.reference_handle = input.reference.trim();
+              } else {
+                const refPath = resolveIn(input.reference);
+                if (!existsSync(refPath)) {
+                  return { content: `Reference image not found: ${refPath}` };
+                }
+                body.reference_base64 = (await inlineImage(refPath)).data_base64;
+              }
             }
           } catch (e) {
             return { content: String(e.message || e) };
@@ -1736,7 +1749,7 @@ export default Plugin.define({
           await context.progress({
             status:
               "Asking the MTPLX host's vision model to review the image " +
-              "(a cold vision bank takes a few minutes to load)…",
+              "(quick if a vision model is loaded, up to a minute or two if not)…",
           });
           let out;
           try {
@@ -1760,7 +1773,7 @@ export default Plugin.define({
           }
           return {
             content:
-              `Vision review (${out.model}):\n${out.review}` +
+              `Vision review (${out.model}${out.cached ? ", same answer as a moment ago" : ""}):\n${out.review}` +
               (out.truncated
                 ? "\n(reply hit the token budget — retry with a shorter question)"
                 : ""),
