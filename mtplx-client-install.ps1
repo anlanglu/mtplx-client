@@ -1146,6 +1146,19 @@ const resolveOutput = (wantPath, defaultDir, prefix, ext) => {
   return asDir ? path.join(want, generated) : want;
 };
 
+// ComfyUI kit results live on the host, sealed to your key. These two tools
+// move files between this machine and the host's /comfy routes.
+const COMFY_API = `${BASE}/comfy`;
+const COMFY_OUT_DIR = path.join(os.homedir(), ".mtplx", "comfy-out");
+const COMFY_HANDLE = /^(job|upload):([A-Za-z0-9-]{4,40})\/([^/\\]{1,200})$/;
+const safeName = (name) =>
+  path.basename(String(name)).replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 120) || "file";
+const comfyFetch = async (url, init = {}) =>
+  request(url, {
+    ...init,
+    headers: { Authorization: `Bearer ${KEY}`, ...(init.headers || {}) },
+  });
+
 export default Plugin.define({
   id: "mtplx.image-generation",
   async setup(ctx) {
@@ -2162,10 +2175,150 @@ export default Plugin.define({
           };
         },
       });
+
+      editor.add({
+        name: "comfy_download",
+        description:
+          "Save the result files of a ComfyUI kit job (the `comfyui` tools) onto " +
+          "THIS machine. Those tools only return handles like job:<id>/<file> " +
+          "because the images are generated and kept sealed on the host; call " +
+          "this with the job_id (all files of the job) or one handle to download " +
+          "them with your key and get the local paths. Do this as soon as a " +
+          "job is done: the host deletes results about an hour after you " +
+          "download them (48 hours at the latest).",
+        input: {
+          type: "object",
+          properties: {
+            job_id: {
+              type: "string",
+              description: "Job id from run_workflow / get_job_status; downloads every output file.",
+            },
+            handle: {
+              type: "string",
+              description: "One file, as job:<id>/<file> (instead of job_id).",
+            },
+            output_dir: {
+              type: "string",
+              description:
+                "Folder to save into (absolute, or relative to the home directory; ~ is " +
+                "expanded). Default ~/.mtplx/comfy-out/.",
+            },
+          },
+          additionalProperties: false,
+        },
+        options: { codemode: false },
+        execute: async (input, context) => {
+          if (!installed) {
+            return { content: "The MTPLX client is not installed: re-run the installer." };
+          }
+          const want = typeof input.output_dir === "string" ? input.output_dir.trim() : "";
+          const dir = want
+            ? path.resolve(os.homedir(), want.replace(/^~/, os.homedir()))
+            : COMFY_OUT_DIR;
+          let files = [];
+          try {
+            if (typeof input.handle === "string" && input.handle) {
+              const m = COMFY_HANDLE.exec(input.handle.trim());
+              if (!m || m[1] !== "job") throw new Error("handle must look like job:<id>/<file>");
+              files = [{ job: m[2], name: m[3] }];
+            } else if (typeof input.job_id === "string" && input.job_id) {
+              const id = input.job_id.trim().replace(/[^A-Za-z0-9-]/g, "");
+              const res = await comfyFetch(`${COMFY_API}/v1/jobs/${id}`, { signal: context.signal });
+              const info = await res.json();
+              if (info.status !== "done" && !(info.files || []).length) {
+                return {
+                  content: `Job ${id} is ${info.status || "not finished"}; it has no files yet. Wait for it with wait_for_job, then call this again.`,
+                };
+              }
+              files = (info.files || []).map((f) => ({ job: id, name: f.name }));
+            } else {
+              return { content: "Give a job_id or a handle." };
+            }
+            if (!files.length) return { content: "That job produced no files." };
+            await mkdir(dir, { recursive: true });
+            const saved = [];
+            for (const f of files) {
+              const res = await comfyFetch(
+                `${COMFY_API}/v1/jobs/${f.job}/files/${encodeURIComponent(f.name)}`,
+                { signal: context.signal },
+              );
+              let dest = path.join(dir, safeName(f.name));
+              if (existsSync(dest)) {
+                const ext = path.extname(dest);
+                dest = path.join(dir, `${path.basename(dest, ext)}-${f.job}${ext}`);
+              }
+              await writeFile(dest, Buffer.from(await res.arrayBuffer()));
+              saved.push(dest);
+            }
+            return {
+              content:
+                `Saved ${saved.length} file${saved.length === 1 ? "" : "s"}:\n` +
+                saved.join("\n") +
+                "\nTell the user where they are. They are decrypted copies on this machine; " +
+                "the host keeps the sealed originals for about an hour.",
+            };
+          } catch (e) {
+            return { content: `Download failed: ${String(e.message || e).slice(0, 300)}` };
+          }
+        },
+      });
+
+      editor.add({
+        name: "comfy_upload",
+        description:
+          "Send a local image to the host so the ComfyUI kit tools can use it as an " +
+          "input (editing, inspiration, masks, upscaling). The kit cannot read files on " +
+          "this machine; this uploads the image sealed to your key and returns a handle " +
+          "like upload:<id>/<file>. Pass that handle as image_path (or in a list of " +
+          "images) to run_workflow / run_preset / postprocess_saved_output. Result " +
+          "handles from earlier jobs (job:<id>/<file>) work the same way, no upload needed.",
+        input: {
+          type: "object",
+          properties: {
+            path: {
+              type: "string",
+              description: "Local image file (PNG, JPEG, WebP, AVIF; up to 50 MB). ~ is expanded.",
+            },
+          },
+          required: ["path"],
+          additionalProperties: false,
+        },
+        options: { codemode: false },
+        execute: async (input, context) => {
+          if (!installed) {
+            return { content: "The MTPLX client is not installed: re-run the installer." };
+          }
+          try {
+            const file = path.resolve(
+              os.homedir(),
+              String(input.path || "").trim().replace(/^~/, os.homedir()),
+            );
+            const data = await readFile(file);
+            if (data.length > 50 * 1024 * 1024) throw new Error("larger than 50 MB");
+            const res = await comfyFetch(
+              `${COMFY_API}/v1/uploads?name=${encodeURIComponent(safeName(file))}`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/octet-stream" },
+                body: data,
+                signal: context.signal,
+              },
+            );
+            const out = await res.json();
+            return {
+              content:
+                `Uploaded ${path.basename(file)} (${out.bytes} bytes), sealed to your key. ` +
+                `Handle: ${out.handle}\nUse it as image_path in the comfyui tools. ` +
+                "The host deletes uploads after 24 hours.",
+            };
+          } catch (e) {
+            return { content: `Upload failed: ${String(e.message || e).slice(0, 300)}` };
+          }
+        },
+      });
     });
   },
 });
-
 '@
 
     $imgPkg = @'
@@ -2444,6 +2597,8 @@ servers["comfyui"] = {
     "type": "remote",
     "url": f"{base}/comfy/mcp",
     "oauth": False,
+    # The host requires your key: results and prompts are per-user and sealed.
+    "headers": {"Authorization": f"Bearer {key}"},
     "protocol": "legacy",
     "timeout": {"startup": 60000, "catalog": 60000, "execution": 600000},
 }
