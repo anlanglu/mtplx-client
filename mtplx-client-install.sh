@@ -17,7 +17,9 @@
 #      that call the host's media job services — nothing model-related is
 #      installed on this machine)
 #   4. Writes ~/.config/opencode/opencode.jsonc so the MTPLX providers your key can use
-#      point at the host's Tailscale URL with your personal API key
+#      point at the host's Tailscale URL with your personal API key, and adds
+#      the host's ComfyUI MCP server (mcp.servers.comfyui — Sean's agent-kit
+#      tools, served by the host over streamable HTTP)
 #   5. Logs Tailscale in (prints a URL you click exactly once)
 #   6. Verifies the connection to the host
 #
@@ -84,7 +86,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-05-2008"
+INSTALLER_VERSION="2026-12-05-2104-mcp1"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -2167,6 +2169,22 @@ if skip_img == "0" or os.path.isdir(image_plugin_path):
 else:
     plugins = [p for p in plugins if p != image_plugin_path]
 cfg["plugins"] = plugins
+
+# ComfyUI MCP: Sean's agent kit, served by the HOST over streamable HTTP (the
+# kit server itself is stdio-only and pins ComfyUI to loopback, so it cannot
+# run on this machine). Write/refresh ONLY our own server entry — the user's
+# other MCP servers survive the merge.
+mcp_cfg = cfg.get("mcp") if isinstance(cfg.get("mcp"), dict) else {}
+servers = mcp_cfg.get("servers") if isinstance(mcp_cfg.get("servers"), dict) else {}
+servers["comfyui"] = {
+    "type": "remote",
+    "url": f"{base}/comfy/mcp",
+    "oauth": False,
+    "protocol": "legacy",
+    "timeout": {"startup": 60000, "catalog": 60000, "execution": 600000},
+}
+mcp_cfg["servers"] = servers
+cfg["mcp"] = mcp_cfg
 
 with open(cfg_path, "w") as f:
     json.dump(cfg, f, indent=2, ensure_ascii=False)
