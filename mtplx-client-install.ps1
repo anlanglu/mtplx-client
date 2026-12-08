@@ -197,7 +197,7 @@ if ($Update -and ((-not $Base) -or (-not $Key))) {
     if (Test-Path $OC_CONFIG_FILE) {
         Info "reading base + key from existing config ($OC_CONFIG_FILE)..."
         $jsonc = Get-Content -Raw -Path $OC_CONFIG_FILE
-        foreach ($pid0 in @('mtplx', 'mtplx-27b', 'mtplx-35b', 'mtplx-inkling', 'mtplx-flashnext', 'mtplx-sushi', 'mtplx-qwen4', 'mtplx-qwen4u', 'mtplx-qwen4ou', 'mtplx-qwen4ou8')) {
+        foreach ($pid0 in @('mtplx', 'mtplx-27b', 'mtplx-35b', 'mtplx-inkling', 'mtplx-flashnext', 'mtplx-sushi', 'mtplx-qwen4', 'mtplx-qwen4u', 'mtplx-qwen4ou', 'mtplx-qwen4ou8', 'mtplx-qwen35u')) {
             # Find this provider, then take the first baseURL/apiKey after it:
             # "settings" comes before the (deeply nested) "models", and the
             # baseURL must end in /<provider>/v1 so we never read a neighbour's.
@@ -648,7 +648,7 @@ if ($true) {
     @"
 const mtplxProviderID = (input) =>
   input?.model?.providerID || input?.provider?.id;
-const mtplxProviderIDs = new Set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8"]);
+const mtplxProviderIDs = new Set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx-qwen35u"]);
 
 const mtplxInjectedOutputCap = 32000;
 const mtplxRequestedOutputHeader = "x-mtplx-max-response-tokens";
@@ -723,7 +723,7 @@ export default MTPLXSessionHeaders;
 // No prompt, tool-schema or generation-option rewriting belongs here.
 import { MTPLXSessionHeaders } from "./index.js";
 import { setupResumable } from "./resumable.js";
-const providerIDs = ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8"];
+const providerIDs = ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx-qwen35u"];
 export default {
   id: "mtplx.session-headers",
   server: MTPLXSessionHeaders,
@@ -2492,6 +2492,7 @@ for prefix, name, display_key in [
     ("mtplx-qwen4u",    "MTPLX (Qwen4 35B-A3B Uncensored)","Qwen4-35B-A3B-MLX-4bit-Abliterated"),
     ("mtplx-qwen4ou",   "MTPLX (Qwen4 35B-A3B OpenUncensored)","Qwen4-35B-A3B-Uncensored-oQ6e-mtp"),
     ("mtplx-qwen4ou8",  "MTPLX (Qwen4 35B-A3B OpenUncensored 8-bit)","Qwen4-35B-A3B-Uncensored-oQ8e-mtp"),
+    ("mtplx-qwen35u",   "MTPLX (Qwen3.5 9B Uncensored, fast lane)","Qwen3.5-9B-abliterated-MLX-4bit"),
 ]:
     p = model_map.get(prefix)
     if p is None:
@@ -2535,7 +2536,11 @@ CONTEXT = {
     "mtplx-qwen4u": 458752,
     "mtplx-qwen4ou": 458752,
     "mtplx-qwen4ou8": 458752,
+    "mtplx-qwen35u": 131072,
 }
+
+# Models that read text only (no vision tower): OpenCode must not send them images.
+TEXT_ONLY = {"mtplx-qwen35u"}
 
 def provider(pid, name, mid, display):
     return {
@@ -2554,7 +2559,7 @@ def provider(pid, name, mid, display):
                 "compatibility": {"reasoningField": "reasoning_content"},
                 "capabilities": {
                     "tools": True,
-                    "input": ["text", "image"],
+                    "input": ["text"] if pid in TEXT_ONLY else ["text", "image"],
                     "output": ["text"],
                     "reasoning": {"supported": True},
                 },
@@ -2580,7 +2585,7 @@ cfg.setdefault("$schema", "https://opencode.ai/config.json")
 # models (9B, Flash-Next, Flash-Next Uncensored, Qwen4 Uncensored, 27B, 35B) come last:
 # only the admin key still sees them. Subagents use the same model as the main agent, so
 # they share the loaded weights instead of loading a second model.
-PREFERRED = ["mtplx-qwen4ou", "mtplx-qwen4", "mtplx-qwen4ou8", "mtplx-inkling",
+PREFERRED = ["mtplx-qwen4ou", "mtplx-qwen4", "mtplx-qwen4ou8", "mtplx-inkling", "mtplx-qwen35u",
              "mtplx-qwen4u", "mtplx-sushi", "mtplx-flashnext", "mtplx", "mtplx-35b", "mtplx-27b"]
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
 if _default:
