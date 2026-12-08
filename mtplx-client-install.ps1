@@ -2536,7 +2536,7 @@ CONTEXT = {
     "mtplx-qwen4u": 458752,
     "mtplx-qwen4ou": 458752,
     "mtplx-qwen4ou8": 458752,
-    "mtplx-qwen35u": 131072,
+    "mtplx-qwen35u": 65536,
 }
 
 # Models that read text only (no vision tower): OpenCode must not send them images.
