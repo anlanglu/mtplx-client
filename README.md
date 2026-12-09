@@ -16,24 +16,18 @@ only prompts and token streams cross the wire (~1.2 MB/s upload).
 
 ### Models
 
-| Provider ID | Model | Session Bank |
+| Provider ID | Model | Access |
 |---|---|---|
-| `mtplx` | Qwen3.5 9B (shared) | 6 GB |
-| `mtplx-27b` | Qwen3.8 27B | 8 GB |
-| `mtplx-35b` | Qwen3.6 35B-A3B | 6 GB |
-| `mtplx-inkling` | Inkling 2 Mini | 6 GB |
-| `mtplx-flashnext` | Qwen3.8 Flash-Next 125B-A6B | 6 GB |
-| `mtplx-sushi` | Qwen3.8 Flash-Next Uncensored 125B-A6B *(restricted)* | 6 GB |
+| `mtplx-qwen4ou` | Qwen4 35B-A3B OpenUncensored (the default) | restricted |
+| `mtplx-qwen4` | Qwen4 35B-A3B | every key |
+| `mtplx-qwen4ou8` | Qwen4 35B-A3B OpenUncensored 8-bit | restricted |
+| `mtplx-inkling` | Inkling 2 Mini | every key |
 
-Flash-Next loads ~99 GB and evicts other models — the first request triggers a
-brief 503 on the other models. That's expected.
-
-**`mtplx-sushi` is restricted.** Only the Anlang, Sean McGough, and admin keys
-are granted the `restricted` class, so only those can use it; everyone else gets
-`403 model_not_allowed` if they select it. It is the uncensored "Sushi" mixed
-3/4/8-bit build: ~66 GB of weights plus a ~95 GiB on-SSD n-gram table, so its
-resident footprint needs the whole machine — run it in isolation (stop the other
-models) until the real footprint has been validated by manual test.
+The installer only writes the models your key may use (the host's `/v1/models`
+answers with exactly those). A *restricted* model needs your key to be granted
+that class; anyone else gets `403 model_not_allowed`. Older models (9B, 27B,
+35B, Flash-Next, Sushi, Qwen4 Uncensored, 9B Uncensored) have been removed from
+the host; `--update` deletes them from an old config.
 
 ### Media generation (runs on the host)
 
@@ -221,15 +215,16 @@ After installation, open a new terminal and run:
 opencode
 ```
 
-- Starts on **MTPLX 27B** by default
+- Starts on **Qwen4 35B-A3B OpenUncensored** when your key may use it, else
+  **Qwen4 35B-A3B**
 - Switch models with `/models`
-- Subagents run on **9B** (`mtplx`)
+- Subagents use the same model as the main agent (it is already loaded)
 - Ask for an image (e.g. "draw me a…") or a short clip (e.g. "animate
   this") — the agent uses the `generate_image` / `generate_video` tools,
   which run on the host; they are not router models. Video jobs take hours,
   so confirm with the agent before firing one.
-- If you see 503 errors on the first Flash-Next request, that's normal
-  (it loads ~99 GB and evicts other models). Subsequent requests will be fast.
+- The first request to a model that is not loaded waits ~11 s while it
+  loads. Later requests are fast.
 
 Your API key and the host URL live in `~/.config/opencode/opencode.jsonc`
 (`%USERPROFILE%\.config\opencode\opencode.jsonc` on Windows).
@@ -238,7 +233,7 @@ Your API key and the host URL live in `~/.config/opencode/opencode.jsonc`
 
 All providers share these settings:
 
-- **context**: per model, set by the installer to match the host (9B and 27B 131072, 35B 262144, Inkling 196608, Flash-Next 98304, Sushi 262144)
+- **context**: per model, set by the installer to match the host (Qwen4 family 458752, Inkling 196608)
 - **KV cache**: q8
 - **output**: 16384
 - **compaction**: `{ "auto": true, "buffer": "25%" }`
@@ -265,7 +260,7 @@ first run.
 
 ### 503 on model requests
 
-The router may be processing a queued request or loading Flash-Next. Wait a
+The router may be processing a queued request or loading a model. Wait a
 moment and retry.
 
 ### Key rejected (401)

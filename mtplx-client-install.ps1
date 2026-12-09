@@ -197,7 +197,8 @@ if ($Update -and ((-not $Base) -or (-not $Key))) {
     if (Test-Path $OC_CONFIG_FILE) {
         Info "reading base + key from existing config ($OC_CONFIG_FILE)..."
         $jsonc = Get-Content -Raw -Path $OC_CONFIG_FILE
-        foreach ($pid0 in @('mtplx', 'mtplx-27b', 'mtplx-35b', 'mtplx-inkling', 'mtplx-flashnext', 'mtplx-sushi', 'mtplx-qwen4', 'mtplx-qwen4u', 'mtplx-qwen4ou', 'mtplx-qwen4ou8', 'mtplx-qwen35u')) {
+        # the models that exist, then removed ones: an old config may hold only those
+        foreach ($pid0 in @('mtplx-inkling', 'mtplx-qwen4', 'mtplx-qwen4ou', 'mtplx-qwen4ou8', 'mtplx', 'mtplx-27b', 'mtplx-35b', 'mtplx-flashnext', 'mtplx-sushi', 'mtplx-qwen4u', 'mtplx-qwen35u')) {
             # Find this provider, then take the first baseURL/apiKey after it:
             # "settings" comes before the (deeply nested) "models", and the
             # baseURL must end in /<provider>/v1 so we never read a neighbour's.
@@ -208,7 +209,7 @@ if ($Update -and ((-not $Base) -or (-not $Key))) {
                 if ($chunk -match '"baseURL"\s*:\s*"([^"]+)"') { $b = $Matches[1] }
                 if ($chunk -match '"apiKey"\s*:\s*"([^"]+)"')  { $k = $Matches[1] }
                 if ($b -and $k -and $b -match ('/' + [regex]::Escape($pid0) + '(/v1)?/?$')) {
-                    # baseURL looks like https://host.ts.net/mtplx-27b/v1 -
+                    # baseURL looks like https://host.ts.net/mtplx-qwen4ou/v1 -
                     # strip the provider suffix to recover the base origin.
                     $Base = $b -replace ('/' + [regex]::Escape($pid0) + '(/v1)?/?$'), ''
                     $Key = $k
@@ -648,7 +649,7 @@ if ($true) {
     @"
 const mtplxProviderID = (input) =>
   input?.model?.providerID || input?.provider?.id;
-const mtplxProviderIDs = new Set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx-qwen35u"]);
+const mtplxProviderIDs = new Set(["mtplx-inkling", "mtplx-qwen4", "mtplx-qwen4ou", "mtplx-qwen4ou8"]);
 
 const mtplxInjectedOutputCap = 32000;
 const mtplxRequestedOutputHeader = "x-mtplx-max-response-tokens";
@@ -723,7 +724,7 @@ export default MTPLXSessionHeaders;
 // No prompt, tool-schema or generation-option rewriting belongs here.
 import { MTPLXSessionHeaders } from "./index.js";
 import { setupResumable } from "./resumable.js";
-const providerIDs = ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx-qwen35u"];
+const providerIDs = ["mtplx-inkling", "mtplx-qwen4", "mtplx-qwen4ou", "mtplx-qwen4ou8"];
 export default {
   id: "mtplx.session-headers",
   server: MTPLXSessionHeaders,
@@ -2482,17 +2483,10 @@ def load():
 # Build provs from discovered model IDs.
 provs = {}
 for prefix, name, display_key in [
-    ("mtplx",           "MTPLX (Qwen3.5 9B)",                "Qwen3.5-9B-MTPLX-Optimized-Speed"),
-    ("mtplx-27b",       "MTPLX (Qwen3.8 27B)",               "Qwen3.8-27B-MTPLX-Optimized-Speed"),
-    ("mtplx-35b",       "MTPLX (Qwen3.6 35B-A3B)",           "Qwen3.6-35B-A3B-MTPLX-Optimized-Balance"),
     ("mtplx-inkling",   "MTPLX (Inkling 2 Mini)",            "Inkling-2-Mini-MTPLX-Optimized-Quality"),
-    ("mtplx-flashnext", "MTPLX (Qwen3.8 Flash-Next 125B-A6B)","Qwen3.8-Flash-Next-MTPLX-Bare-Speed"),
-    ("mtplx-sushi",     "MTPLX (Qwen3.8 Flash-Next Uncensored 125B-A6B)","Qwen3.8-Flash-Next-Uncensored-MLX-Sushi-mixed-3-4-8bit-BF16-SSDNgram"),
     ("mtplx-qwen4",     "MTPLX (Qwen4 35B-A3B)","Qwen4-35B-A3B-oQ6e"),
-    ("mtplx-qwen4u",    "MTPLX (Qwen4 35B-A3B Uncensored)","Qwen4-35B-A3B-MLX-4bit-Abliterated"),
     ("mtplx-qwen4ou",   "MTPLX (Qwen4 35B-A3B OpenUncensored)","Qwen4-35B-A3B-Uncensored-oQ6e-mtp"),
     ("mtplx-qwen4ou8",  "MTPLX (Qwen4 35B-A3B OpenUncensored 8-bit)","Qwen4-35B-A3B-Uncensored-oQ8e-mtp"),
-    ("mtplx-qwen35u",   "MTPLX (Qwen3.5 9B Uncensored, fast lane)","Qwen3.5-9B-abliterated-MLX-4bit"),
 ]:
     p = model_map.get(prefix)
     if p is None:
@@ -2526,21 +2520,18 @@ if not provs:
 # Context window per provider, matching the host's CONTEXT_WINDOW in
 # model-config/*.conf (sized from the 2026-12-02 memory/quality benchmark).
 CONTEXT = {
-    "mtplx": 131072,
-    "mtplx-27b": 131072,
-    "mtplx-35b": 262144,
     "mtplx-inkling": 196608,
-    "mtplx-flashnext": 98304,
-    "mtplx-sushi": 262144,
     "mtplx-qwen4": 458752,
-    "mtplx-qwen4u": 458752,
     "mtplx-qwen4ou": 458752,
     "mtplx-qwen4ou8": 458752,
-    "mtplx-qwen35u": 65536,
 }
 
+# Providers of models removed from the host. Not offered any more; listed so that
+# --update deletes them from an old config (see the clean-up loop below).
+RETIRED_PROVIDERS = set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen35u"])
+
 # Models that read text only (no vision tower): OpenCode must not send them images.
-TEXT_ONLY = {"mtplx-qwen35u"}
+TEXT_ONLY = set()
 
 def provider(pid, name, mid, display):
     return {
@@ -2573,20 +2564,18 @@ cfg = {} if fresh else (load() or {})
 providers = cfg.get("providers", {})
 for pid, (name, mid, display) in provs.items():
     providers[pid] = provider(pid, name, mid, display)
-# Drop MTPLX providers this key can no longer use (an earlier install may have
-# written them); anything that is not one of ours is left alone.
-for pid in [p for p in providers if p in CONTEXT and p not in provs]:
+# Drop MTPLX providers this key can no longer use, or whose model was removed (an
+# earlier install may have written them); anything that is not one of ours is left alone.
+for pid in [p for p in providers if (p in CONTEXT or p in RETIRED_PROVIDERS) and p not in provs]:
     del providers[pid]
 cfg["providers"] = providers
 
 cfg.setdefault("$schema", "https://opencode.ai/config.json")
 # Default model: Qwen4 OpenUncensored when the key may use it (restricted class), else
-# Qwen4 35B-A3B (unrestricted: every key), else the first model the key may use. Retired
-# models (9B, Flash-Next, Flash-Next Uncensored, Qwen4 Uncensored, 27B, 35B) come last:
-# only the admin key still sees them. Subagents use the same model as the main agent, so
-# they share the loaded weights instead of loading a second model.
-PREFERRED = ["mtplx-qwen4ou", "mtplx-qwen4", "mtplx-qwen4ou8", "mtplx-inkling", "mtplx-qwen35u",
-             "mtplx-qwen4u", "mtplx-sushi", "mtplx-flashnext", "mtplx", "mtplx-35b", "mtplx-27b"]
+# Qwen4 35B-A3B (unrestricted: every key), else the first model the key may use.
+# Subagents use the same model as the main agent, so they share the loaded weights
+# instead of loading a second model.
+PREFERRED = ["mtplx-qwen4ou", "mtplx-qwen4", "mtplx-qwen4ou8", "mtplx-inkling"]
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
 if _default:
     cfg["model"] = f"{_default}/{provs[_default][1]}"
@@ -2809,7 +2798,7 @@ if ($NoVerify) {
     Info "Checking model endpoint with API key..."
     try {
         $models = Get-Url "${Base}/v1/models" @{ Authorization = "Bearer ${Key}" }
-        if ($models -match "mtplx-27b" -or $models -match "data") {
+        if ($models -match "mtplx-qwen4" -or $models -match "data") {
             Ok "key accepted — model list:"
             try {
                 (($models -join "`n") | ConvertFrom-Json).data | ForEach-Object { "    - $($_.id)" }

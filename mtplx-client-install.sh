@@ -86,7 +86,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-07-2330"
+INSTALLER_VERSION="2026-12-08-2330"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -169,13 +169,14 @@ except Exception:
     sys.exit(1)
 
 providers = cfg.get("providers", {})
-for pid in ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx-qwen35u"]:
+# the models that exist, then removed ones: an old config may hold only those
+for pid in ["mtplx-inkling", "mtplx-qwen4", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx", "mtplx-27b", "mtplx-35b", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen35u"]:
     if pid in providers:
         settings = providers[pid].get("settings", {})
         base_url = settings.get("baseURL", "")
         api_key = settings.get("apiKey", "")
         if base_url and api_key:
-            # baseURL is like https://host.ts.net/mtplx-27b/v1 — strip provider suffix
+            # baseURL is like https://host.ts.net/mtplx-qwen4ou/v1 — strip provider suffix
             # to get the base origin
             base_origin = re.sub(r'/mtplx(-\w+)?(/v1)?$', '', base_url)
             print(f'BASE="{base_origin}"')
@@ -398,7 +399,7 @@ mkdir -p "$PLUGIN_DIR"
 cat > "$PLUGIN_DIR/index.js" <<'MTPLX_PLUGIN_INDEX'
 const mtplxProviderID = (input) =>
   input?.model?.providerID || input?.provider?.id;
-const mtplxProviderIDs = new Set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx-qwen35u"]);
+const mtplxProviderIDs = new Set(["mtplx-inkling", "mtplx-qwen4", "mtplx-qwen4ou", "mtplx-qwen4ou8"]);
 
 const mtplxInjectedOutputCap = 32000;
 const mtplxRequestedOutputHeader = "x-mtplx-max-response-tokens";
@@ -472,7 +473,7 @@ cat > "$PLUGIN_DIR/server.js" <<'MTPLX_PLUGIN_SERVER'
 // No prompt, tool-schema or generation-option rewriting belongs here.
 import { MTPLXSessionHeaders } from "./index.js";
 import { setupResumable } from "./resumable.js";
-const providerIDs = ["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-inkling", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4", "mtplx-qwen4u", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx-qwen35u"];
+const providerIDs = ["mtplx-inkling", "mtplx-qwen4", "mtplx-qwen4ou", "mtplx-qwen4ou8"];
 export default {
   id: "mtplx.session-headers",
   server: MTPLXSessionHeaders,
@@ -2226,17 +2227,10 @@ def load():
 # Build provs from discovered model IDs.
 provs = {}
 for prefix, name, mid_key, display_key in [
-    ("mtplx",           "MTPLX (Qwen3.5 9B)",                "id",  "Qwen3.5-9B-MTPLX-Optimized-Speed"),
-    ("mtplx-27b",       "MTPLX (Qwen3.8 27B)",               "id",  "Qwen3.8-27B-MTPLX-Optimized-Speed"),
-    ("mtplx-35b",       "MTPLX (Qwen3.6 35B-A3B)",           "id",  "Qwen3.6-35B-A3B-MTPLX-Optimized-Balance"),
     ("mtplx-inkling",   "MTPLX (Inkling 2 Mini)",            "id",  "Inkling-2-Mini-MTPLX-Optimized-Quality"),
-    ("mtplx-flashnext", "MTPLX (Qwen3.8 Flash-Next 125B-A6B)","id",  "Qwen3.8-Flash-Next-MTPLX-Bare-Speed"),
-    ("mtplx-sushi",     "MTPLX (Qwen3.8 Flash-Next Uncensored 125B-A6B)","id",  "Qwen3.8-Flash-Next-Uncensored-MLX-Sushi-mixed-3-4-8bit-BF16-SSDNgram"),
     ("mtplx-qwen4",     "MTPLX (Qwen4 35B-A3B)","id",  "Qwen4-35B-A3B-oQ6e"),
-    ("mtplx-qwen4u",    "MTPLX (Qwen4 35B-A3B Uncensored)","id",  "Qwen4-35B-A3B-MLX-4bit-Abliterated"),
     ("mtplx-qwen4ou",   "MTPLX (Qwen4 35B-A3B OpenUncensored)","id",  "Qwen4-35B-A3B-Uncensored-oQ6e-mtp"),
     ("mtplx-qwen4ou8",  "MTPLX (Qwen4 35B-A3B OpenUncensored 8-bit)","id",  "Qwen4-35B-A3B-Uncensored-oQ8e-mtp"),
-    ("mtplx-qwen35u",   "MTPLX (Qwen3.5 9B Uncensored, fast lane)","id",  "Qwen3.5-9B-abliterated-MLX-4bit"),
 ]:
     p = model_map.get(prefix)
     if p is None:
@@ -2263,21 +2257,18 @@ if _allowed is not None:
 # Context window per provider, matching the host's CONTEXT_WINDOW in
 # model-config/*.conf (sized from the 2026-12-02 memory/quality benchmark).
 CONTEXT = {
-    "mtplx": 131072,
-    "mtplx-27b": 131072,
-    "mtplx-35b": 262144,
     "mtplx-inkling": 196608,
-    "mtplx-flashnext": 98304,
-    "mtplx-sushi": 262144,
     "mtplx-qwen4": 458752,
-    "mtplx-qwen4u": 458752,
     "mtplx-qwen4ou": 458752,
     "mtplx-qwen4ou8": 458752,
-    "mtplx-qwen35u": 65536,
 }
 
+# Providers of models removed from the host. Not offered any more; listed so that
+# --update deletes them from an old config (see the clean-up loop below).
+RETIRED_PROVIDERS = set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen35u"])
+
 # Models that read text only (no vision tower): OpenCode must not send them images.
-TEXT_ONLY = {"mtplx-qwen35u"}
+TEXT_ONLY = set()
 
 def provider(pid, name, mid, display):
     return {
@@ -2309,20 +2300,18 @@ cfg = {} if fresh else (load() or {})
 providers = cfg.get("providers", {})
 for pid, (name, mid, display) in provs.items():
     providers[pid] = provider(pid, name, mid, display)
-# Drop MTPLX providers this key can no longer use (an earlier install may have
-# written them); anything that is not one of ours is left alone.
-for pid in [p for p in providers if p in CONTEXT and p not in provs]:
+# Drop MTPLX providers this key can no longer use, or whose model was removed (an
+# earlier install may have written them); anything that is not one of ours is left alone.
+for pid in [p for p in providers if (p in CONTEXT or p in RETIRED_PROVIDERS) and p not in provs]:
     del providers[pid]
 cfg["providers"] = providers
 
 cfg.setdefault("$schema", "https://opencode.ai/config.json")
 # Default model: Qwen4 OpenUncensored when the key may use it (restricted class), else
-# Qwen4 35B-A3B (unrestricted: every key), else the first model the key may use. Retired
-# models (9B, Flash-Next, Flash-Next Uncensored, Qwen4 Uncensored, 27B, 35B) come last:
-# only the admin key still sees them. Subagents use the same model as the main agent, so
-# they share the loaded weights instead of loading a second model.
-PREFERRED = ["mtplx-qwen4ou", "mtplx-qwen4", "mtplx-qwen4ou8", "mtplx-inkling", "mtplx-qwen35u",
-             "mtplx-qwen4u", "mtplx-sushi", "mtplx-flashnext", "mtplx", "mtplx-35b", "mtplx-27b"]
+# Qwen4 35B-A3B (unrestricted: every key), else the first model the key may use.
+# Subagents use the same model as the main agent, so they share the loaded weights
+# instead of loading a second model.
+PREFERRED = ["mtplx-qwen4ou", "mtplx-qwen4", "mtplx-qwen4ou8", "mtplx-inkling"]
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
 if _default:
     cfg["model"] = f"{_default}/{provs[_default][1]}"
