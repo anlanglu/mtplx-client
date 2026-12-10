@@ -586,6 +586,20 @@ def update_schedule(sid: str, **change) -> Optional[dict]:
     return None
 
 
+def local_tz() -> dict:
+    """This Mac's time zone, which schedules run in: its IANA name when known (the page shows times
+    in it and tells the model), and the current offset from UTC in minutes."""
+    name = ""
+    try:
+        path = os.path.realpath("/etc/localtime")
+        if "zoneinfo/" in path:
+            name = path.split("zoneinfo/", 1)[1]
+    except OSError:
+        pass
+    off = -(time.altzone if time.localtime().tm_isdst > 0 else time.timezone) // 60
+    return {"tz": name or time.strftime("%Z"), "utc_offset": off}
+
+
 def is_home_base() -> bool:
     return HB_CONF.exists()
 
@@ -1322,9 +1336,9 @@ def make_handler(home: Home):
 
         def api(self, method: str, p: list, q: dict) -> None:
             if p == ["info"] and method == "GET":
-                return self.send(200, {"app": "mtplx-home", "version": VERSION,
-                                       "features": ["memory", "chats", "schedules", "push"],
-                                       "limits": {"profile": PROFILE_MAX, "note": NOTE_MAX}})
+                return self.send(200, dict({"app": "mtplx-home", "version": VERSION,
+                                            "features": ["memory", "chats", "schedules", "push"],
+                                            "limits": {"profile": PROFILE_MAX, "note": NOTE_MAX}}, **local_tz()))
             if p[:1] == ["memory"]:
                 return self.memory(method, p[1:], q)
             if p[:1] == ["chats"]:
@@ -1895,7 +1909,10 @@ def selftest() -> int:
         ok(st == 200 and v["app"] == "mtplx-home", "ping without a key")
         ok(http("GET", hb + "/api/info")[0] == 401, "no key: 401")
         ok(http("GET", hb + "/api/info", home_token("mtr_someone_else_123"))[0] == 401, "someone else's key: 401")
-        ok(http("GET", hb + "/api/info", H)[0] == 200, "the home base code accepted")
+        st, v = http("GET", hb + "/api/info", H)
+        ok(st == 200, "the home base code accepted")
+        ok(v.get("tz") and isinstance(v.get("utc_offset"), int) and -900 <= v["utc_offset"] <= 900,
+           "info names the time zone schedules run in: %s" % v.get("tz"))
         ok(http("GET", hb + "/api/info", KEY)[0] == 200, "raw key accepted too (turned into the code on arrival)")
         st, v = http("GET", hb + "/api/info", host_hash(KEY))
         ok(st == 401 and v.get("update"), "the hash the host stores is refused (with 'update needed')")

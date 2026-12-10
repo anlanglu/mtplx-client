@@ -73,8 +73,9 @@ shares it.
 
 ## Schedules (on a Mac)
 
-With a home base, add schedules in the chat page (Settings → Schedules), or with
-`mtplx-assist` on the home base Mac. Without one, run `mtplx-homebase-install.sh --laptop`
+With a home base, add schedules in the chat page: just ask in a chat ("every weekday at 7, give
+me…"), or use Settings → Home base → Add a schedule. You can also use `mtplx-assist` on the home
+base Mac. Without one, run `mtplx-homebase-install.sh --laptop`
 on your Mac first: it installs `mtplx-assist` but starts no home base.
 
 ```sh
@@ -154,7 +155,24 @@ devices. If your key leaks, ask the host admin for a new one and run the install
 
 With a home base, your memory, chat history and schedules live on it. Schedules run there
 at any hour, and each result shows up in the chat page as a chat. You can add schedules
-from the chat page too (Settings → Schedules).
+from the chat page too: ask for one in a chat, or use Settings → Home base.
+
+### Asking for a schedule in a chat
+
+In the chat page, with a home base connected, ask in your own words: "every weekday half an
+hour after the market opens, give me option ideas", "stop the daily option ideas", "move it to
+6:45". The model sets it up and a line under its reply shows what happened, with Undo:
+
+    ⏰ Scheduled "Daily option ideas": weekdays 07:00, with tools · next Fri 7:00 AM   Undo
+
+If you don't see that line, nothing was scheduled. Times are in the home base's time zone, and
+the model converts the times you give. Asking again with the same name replaces that schedule.
+There are no one-time runs ("tomorrow at 3pm"): schedules repeat. Each run sees your saved
+profile and the notes its task is about, not the chat it was made in.
+
+Without a home base, the model is told it can't schedule anything, so it says so instead of
+pretending. The host's agent (Tools on) has no way to schedule anything either: only that line
+under the reply means a schedule exists.
 
 ### Notifications when a schedule finishes
 
@@ -220,10 +238,10 @@ Mac for now.
   `MTPLX_PYLIB`). Only `mtplx-homebase-install.sh` carries a copy of it, so people who just
   use the host never get it.
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 109 offline checks: a fake host, a fake push
+- `python3 mtplx-assist.py selftest` runs 110 offline checks: a fake host, a fake push
   service, a temporary `~/.mtplx`, and the real home base server on a spare port. Without
   the `cryptography` package (set `MTPLX_PYLIB` to a folder that has it), it skips the
-  notification checks and runs 91.
+  notification checks and runs 92.
 - Notifications are Web Push: RFC 8291 encryption (checked against the RFC's own example)
   and VAPID (RFC 8292). The signing key is `~/.mtplx/vapid.json` (600) and devices are in
   `~/.mtplx/push.json`; the home base sends only to Apple's, Google's, Mozilla's and
