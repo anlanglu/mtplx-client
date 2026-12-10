@@ -22,8 +22,9 @@ Two separate installers:
 - **The home base installer** (`mtplx-homebase-install.sh`, Mac only) goes on the one Mac
   you want as your home base, and nowhere else.
 
-Moving up keeps everything: the chat page moves its browser memory to a home base the
-first time it connects, and the files are the same format at every level.
+Moving up keeps everything: when a browser connects to a home base, the chat page adds that
+browser's memory to it (skipping lines it already has), and the files are the same format at
+every level.
 
 ## Memory in OpenCode
 
@@ -31,10 +32,11 @@ first time it connects, and the files are the same format at every level.
 2. Tell it what to remember: "remember that I prefer short answers", or "remember for my
    garden project that tomatoes are in bed 2".
 
-It also saves on its own when it learns something lasting: who you are, how you like
-answers, or an ongoing project and its decisions. Each time, it tells you in one line what it
+It also saves on its own when you tell it something lasting: who you are, how you like
+answers, or an ongoing project and its decisions. It saves only what you told it, never what
+it looked up with tools, in files or on the web. Each time, it tells you in one line what it
 saved, so you can say "forget that". It doesn't save one-off requests, or private matters
-such as health or money unless you ask, and it never saves passwords or keys. A fact that is
+such as health, money or investments unless you ask, and it never saves passwords or keys. A fact that is
 already saved is never saved twice.
 
 With memory on, the agent loads your short profile once at the start of each conversation
