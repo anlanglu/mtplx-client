@@ -669,10 +669,23 @@ def parse_when(spec: str) -> dict:
         if minute > 59:
             raise Fail("minute must be 0-59")
         return {"kind": "hourly", "minute": minute}
+    m = re.fullmatch(r"monthly(?: (\d{1,2}))?(?: (?:at )?(\d{1,2})(?::(\d{2}))? ?(am|pm)?)?", s)
+    if m:
+        day = int(m.group(1) or 1)
+        if not 1 <= day <= 31:
+            raise Fail("day must be 1-31")
+        hour, minute, ampm = int(m.group(2) or 0), int(m.group(3) or 0), m.group(4)
+        if ampm:
+            if not 1 <= hour <= 12:
+                raise Fail("hour must be 1-12 with am/pm")
+            hour = hour % 12 + (12 if ampm == "pm" else 0)
+        if hour > 23 or minute > 59:
+            raise Fail("time must be 00:00-23:59")
+        return {"kind": "monthly", "day": day, "hour": hour, "minute": minute}
     m = re.fullmatch(r"(?:(daily|every day|weekdays|weekends|[a-z,]+) )?(?:at )?(\d{1,2})(?::(\d{2}))? ?(am|pm)?", s)
     if not m:
         raise Fail('could not read "%s": try "daily 08:00", "weekdays 08:00", "mon,wed 18:00", '
-                   '"hourly" or "every 30m"' % spec)
+                   '"monthly 5 19:00", "hourly" or "every 30m"' % spec)
     word, hour, minute, ampm = m.group(1) or "daily", int(m.group(2)), int(m.group(3) or 0), m.group(4)
     if ampm:
         if not 1 <= hour <= 12:
@@ -703,6 +716,8 @@ def describe_when(w: dict) -> str:
         return "every %dh" % (s // 3600) if s % 3600 == 0 else "every %dm" % (s // 60)
     if w["kind"] == "hourly":
         return "hourly at :%02d" % w["minute"]
+    if w["kind"] == "monthly":
+        return "monthly day %d %02d:%02d" % (w["day"], w["hour"], w["minute"])
     days = w["days"]
     word = ("daily" if days == list(range(7)) else "weekdays" if days == list(range(5))
             else "weekends" if days == [5, 6] else ",".join(DAYS[d] for d in days))
@@ -719,6 +734,17 @@ def next_due(w: dict, after: float) -> float:
         while c.timestamp() <= after:
             c += dt.timedelta(hours=1)
         return c.timestamp()
+    if w["kind"] == "monthly":
+        c = t.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        for _ in range(15):
+            try:
+                day = c.replace(day=w["day"], hour=w["hour"], minute=w["minute"])
+            except ValueError:              # a short month has no day 29-31
+                day = None
+            if day is not None and day.timestamp() > after:
+                return day.timestamp()
+            c = (c + dt.timedelta(days=32)).replace(day=1)
+        raise Fail("schedule has no months")
     for i in range(8):
         day = (t + dt.timedelta(days=i)).replace(hour=w["hour"], minute=w["minute"])
         if day.weekday() in w["days"] and day.timestamp() > after:
@@ -782,6 +808,8 @@ def launchd_plist(s: dict, script: Optional[str] = None) -> bytes:
         p["StartInterval"] = w["seconds"]
     elif w["kind"] == "hourly":
         p["StartCalendarInterval"] = {"Minute": w["minute"]}
+    elif w["kind"] == "monthly":
+        p["StartCalendarInterval"] = {"DayOfMonth": w["day"], "Hour": w["hour"], "Minute": w["minute"]}
     else:
         # launchd: Weekday 0 = Sunday; ours: 0 = Monday
         p["StartCalendarInterval"] = [{"Weekday": (d + 1) % 7, "Hour": w["hour"], "Minute": w["minute"]}
@@ -1736,7 +1764,12 @@ def selftest() -> int:
         ok(parse_when("mon,wed 6:30pm")["hour"] == 18 and parse_when("mon,wed 6:30pm")["days"] == [0, 2], "days pm")
         ok(parse_when("every 2h") == {"kind": "interval", "seconds": 7200}, "interval")
         ok(parse_when("hourly :15") == {"kind": "hourly", "minute": 15}, "hourly")
-        for bad in ("every 5m", "25:00", "funday 08:00", "sometime"):
+        ok(parse_when("monthly 5 19:00") == {"kind": "monthly", "day": 5, "hour": 19, "minute": 0},
+           "monthly")
+        ok(parse_when("monthly") == {"kind": "monthly", "day": 1, "hour": 0, "minute": 0}, "monthly default")
+        ok(parse_when("monthly 5 at 7pm")["hour"] == 19, "monthly pm")
+        ok(describe_when(parse_when("monthly 5 19:00")) == "monthly day 5 19:00", "describe monthly")
+        for bad in ("every 5m", "25:00", "funday 08:00", "sometime", "monthly 32 19:00"):
             try:
                 parse_when(bad)
                 ok(False, "refused " + bad)
@@ -1748,10 +1781,18 @@ def selftest() -> int:
         fri = dt.datetime(2026, 12, 11, 9, 0).timestamp()
         nd = dt.datetime.fromtimestamp(next_due(parse_when("weekdays 08:00"), fri))
         ok(nd.weekday() == 0, "after Friday comes Monday")
+        ok(next_due(parse_when("monthly 5 19:00"),
+                    dt.datetime(2026, 12, 5, 19, 30).timestamp()) ==
+           dt.datetime(2027, 1, 5, 19, 0).timestamp(), "monthly rolls to next month")
+        ok(next_due(parse_when("monthly 31 12:00"),
+                    dt.datetime(2027, 1, 31, 13, 0).timestamp()) ==
+           dt.datetime(2027, 3, 31, 12, 0).timestamp(), "monthly skips short months")
         ok(describe_when(parse_when("daily 7:05")) == "daily 07:05", "describe")
         pl = plistlib.loads(launchd_plist(new_schedule("mon,sun 08:00", "x"), "/x"))
         ok(pl["StartCalendarInterval"] == [{"Weekday": 1, "Hour": 8, "Minute": 0},
                                            {"Weekday": 0, "Hour": 8, "Minute": 0}], "launchd weekdays")
+        pl = plistlib.loads(launchd_plist(new_schedule("monthly 5 19:00", "x"), "/x"))
+        ok(pl["StartCalendarInterval"] == {"DayOfMonth": 5, "Hour": 19, "Minute": 0}, "launchd monthly")
 
         # --- laptop level: run a text schedule and an agent schedule against the fake host
         set_state(memory=True)

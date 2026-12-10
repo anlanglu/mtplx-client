@@ -89,6 +89,7 @@ on your Mac first: it installs `mtplx-assist` but starts no home base.
 |---|---|
 | `daily 08:00`, `weekdays 7:30am`, `weekends 10:00` | that time on those days |
 | `mon,thu 18:00` | those days only |
+| `monthly 5 19:00`, `monthly` | day 5 of every month at 19:00; `monthly` alone is day 1 at midnight |
 | `hourly`, `hourly :15` | every hour, on the hour or at :15 |
 | `every 30m`, `every 2h` | every so often (15 minutes at least) |
 
