@@ -656,14 +656,30 @@ def launchctl(*args) -> None:
     subprocess.run(["launchctl"] + list(args), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def launchd_restart(label: str, path: Path) -> bool:
+    """Stop the job if it runs, then start it from `path`. Right after a bootout, bootstrap can fail
+    for a moment while launchd is still removing the old copy, so it is retried for up to 10 s.
+    (On 2026-12-10 an update left the owner's home base stopped that way.) True once it is loaded."""
+    if os.environ.get("MTPLX_NO_LAUNCHD"):
+        return True
+    dom = "gui/%d" % os.getuid()
+    launchctl("bootout", "%s/%s" % (dom, label))
+    for _ in range(40):
+        if subprocess.run(["launchctl", "bootstrap", dom, str(path)],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            return True
+        time.sleep(0.25)
+    return subprocess.run(["launchctl", "print", "%s/%s" % (dom, label)],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
 def install_launchd(s: dict) -> None:
     if os.environ.get("MTPLX_NO_LAUNCHD"):
         return
     LOGS.mkdir(parents=True, exist_ok=True)
     path = launchd_path(s["id"])
     atomic_write(path, launchd_plist(s), 0o644)
-    launchctl("bootout", "gui/%d/%s%s" % (os.getuid(), LAUNCHD_PREFIX, s["id"]))
-    launchctl("bootstrap", "gui/%d" % os.getuid(), str(path))
+    launchd_restart(LAUNCHD_PREFIX + s["id"], path)
 
 
 def remove_launchd(sid: str) -> None:
@@ -1482,8 +1498,8 @@ def home_setup(port: int, origins: list, quiet: bool = False) -> None:
              "StandardOutPath": str(LOGS / "homebase.log"), "StandardErrorPath": str(LOGS / "homebase.log")}
     path = Path.home() / "Library" / "LaunchAgents" / (HB_LABEL + ".plist")
     atomic_write(path, plistlib.dumps(plist), 0o644)
-    launchctl("bootout", "gui/%d/%s" % (os.getuid(), HB_LABEL))
-    launchctl("bootstrap", "gui/%d" % os.getuid(), str(path))
+    if not launchd_restart(HB_LABEL, path):
+        log("launchd did not take the home base; start it with: launchctl bootstrap gui/%d %s" % (os.getuid(), path))
     if quiet:                           # the installer prints its own next steps
         return
     print("This Mac is now your home base (127.0.0.1:%d, started by launchd)." % port)
