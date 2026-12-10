@@ -2,7 +2,7 @@
 #
 # mtplx-homebase-install.sh
 #
-# Version: 2026-12-09-2304
+# Version: 2026-12-09-2343
 #
 # Makes an always-on Mac of yours your MTPLX *home base*: it keeps your memory, chat
 # history and schedules for all your devices, and runs schedules at any hour.
@@ -16,13 +16,18 @@
 #      the client installer ran here, otherwise it asks for it once
 #   2. Installs ~/.mtplx/bin/mtplx-assist (one Python file; nothing is downloaded)
 #   3. Starts the home base: a launchd job in your account, listening on 127.0.0.1 only
-#   4. Makes it reachable from your own tailnet only (tailscale serve), after asking
+#   4. Makes it reachable from your own tailnet (tailscale serve), after asking; and, only if
+#      you say so, from the internet too (Tailscale Funnel), so a phone needs no Tailscale
 #   5. Checks that it answers, and the power settings an always-on Mac needs
 #
 #   --laptop      no home base: only schedules, run by launchd while this Mac is awake
 #   --port N      the local port (default 8765)
 #   --no-serve    leave Tailscale alone (prints the command to run instead)
-#   --yes         do not ask before running tailscale serve
+#   --yes         do not ask before running tailscale serve (never makes it public)
+#   --public      also reachable from the internet (Tailscale Funnel). It still opens only
+#                 with your key, and 10 wrong keys lock a device out for 15 minutes, but
+#                 anyone who gets your key could read your memory and chats
+#   --private     your tailnet only again (turns Funnel off)
 #   --uninstall   stop the home base and its schedule jobs and remove mtplx-assist; your
 #                 memory, chats and schedules stay in ~/.mtplx
 #   -h | --help
@@ -46,16 +51,18 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-09-2304"
+HOMEBASE_INSTALLER_VERSION="2026-12-09-2343"
 
-LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; }
+LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC=""
+usage() { sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --laptop)    LAPTOP=1; shift ;;
     --port)      PORT="${2:-}"; shift 2 ;;
     --no-serve)  NO_SERVE=1; shift ;;
     --yes)       YES=1; shift ;;
+    --public)    PUBLIC=yes; shift ;;
+    --private)   PUBLIC=no; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     -h|--help)   usage; exit 0 ;;
     *) err "unknown argument: $1"; usage; exit 2 ;;
@@ -93,6 +100,15 @@ ours = [p for p in proxies if p.rstrip("/") in ("http://127.0.0.1:" + port, "htt
 print("ours" if ours and len(proxies) == len(ours) and set((cfg.get("TCP") or {}).keys()) <= {"443"} else "busy")
 ' "$PORT"
 }
+funnel_on() {   # "yes" when Tailscale Funnel publishes this Mac's serve config to the internet
+  "$TS" serve status --json 2>/dev/null | "$PY" -c '
+import json, sys
+try:
+    cfg = json.load(sys.stdin) or {}
+except ValueError:
+    cfg = {}
+print("yes" if any((cfg.get("AllowFunnel") or {}).values()) else "no")'
+}
 dns_name() {
   "$TS" status --json 2>/dev/null | "$PY" -c '
 import json, sys
@@ -109,6 +125,14 @@ ask_yes() {   # ask_yes "question": default yes; no terminal means no
   printf '%s' "${B}$1 [Y/n] ${C}" > /dev/tty
   read -r a < /dev/tty || return 1
   case "$a" in ''|y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+ask_no() {    # ask_no "question": default no; --yes and no terminal mean no
+  [ "$YES" = "1" ] && return 1
+  have_tty || return 1
+  local a
+  printf '%s' "${B}$1 [y/N] ${C}" > /dev/tty
+  read -r a < /dev/tty || return 1
+  case "$a" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
 }
 
 # ---------------------------------------------------------------------------
@@ -130,7 +154,9 @@ if [ "$UNINSTALL" = "1" ]; then
   if [ -n "$TS" ]; then
     case "$(serve_state)" in
       ours)
-        if "$TS" serve --https=443 off >/dev/null 2>&1; then ok "tailscale serve turned off"
+        "$TS" funnel --https=443 off >/dev/null 2>&1 || true
+        "$TS" serve --https=443 off >/dev/null 2>&1 || true
+        if [ "$(serve_state)" = "free" ]; then ok "tailscale serve (and Funnel, if it was on) turned off"
         else warn "turn it off yourself: $TS serve reset"; fi ;;
       busy) info "tailscale serve has other settings, so it was left alone (see: $TS serve status)" ;;
     esac
@@ -394,6 +420,12 @@ def memory_all() -> dict:
     return {"profile": read_profile(), "notes": list_notes()}
 
 
+def has_fact(text: str, fact: str) -> bool:
+    """Is "- fact" already a line of this text (ignoring case and spacing)? Then a save skips it."""
+    want = ("- " + fact).lower()
+    return any(re.sub(r"\s+", " ", l).strip().lower() == want for l in str(text or "").split("\n"))
+
+
 def memory_save(fact: str, note: str = "") -> dict:
     fact = re.sub(r"\s+", " ", str(fact or "")).strip()
     if not fact:
@@ -405,12 +437,16 @@ def memory_save(fact: str, note: str = "") -> dict:
     with Locked(PROFILE):
         if not note:
             cur = read_profile()
+            if has_fact(cur, fact):
+                return {"ok": True, "where": "your profile", "already": True}
             nxt = (cur + "\n" if cur else "") + "- " + fact
             if len(nxt) > PROFILE_MAX:
                 return {"ok": False, "full": "profile"}
             atomic_write(PROFILE, nxt + "\n")
             return {"ok": True, "where": "your profile"}
         n = find_note(list_notes(), note) or {"slug": slugify(note), "title": note.strip()[:80], "text": ""}
+        if has_fact(n["text"], fact):
+            return {"ok": True, "where": 'the note "%s"' % n["title"], "already": True}
         text = (n["text"] + "\n" if n["text"] else "") + "- " + fact
         if len(text) > NOTE_MAX:
             return {"ok": False, "full": n["title"]}
@@ -419,6 +455,8 @@ def memory_save(fact: str, note: str = "") -> dict:
 
 
 def memory_forget(match: str, note: str = "") -> dict:
+    """Removes every line containing `match`. Says which lines went (or the deleted note's
+    text), so the chat page can offer Undo."""
     m = str(match or "").strip().lower()
     with Locked(PROFILE):
         if note:
@@ -428,19 +466,19 @@ def memory_forget(match: str, note: str = "") -> dict:
             path = NOTES / (n["slug"] + ".md")
             if not m:
                 path.unlink()
-                return {"removed": 1, "deleted": n["title"]}
+                return {"removed": 1, "deleted": n["title"], "text": n["text"]}
             lines = n["text"].split("\n")
             keep = [l for l in lines if m not in l.lower()]
             if len(keep) != len(lines):
                 atomic_write(path, note_file(dict(n, text="\n".join(keep))))
-            return {"removed": len(lines) - len(keep)}
+            return {"removed": len(lines) - len(keep), "lines": [l for l in lines if m in l.lower()]}
         if not m:
             return {"removed": 0}
         lines = read_profile().split("\n")
         keep = [l for l in lines if m not in l.lower()]
         if len(keep) != len(lines):
             atomic_write(PROFILE, "\n".join(keep).strip() + "\n")
-        return {"removed": len(lines) - len(keep)}
+        return {"removed": len(lines) - len(keep), "lines": [l for l in lines if m in l.lower()]}
 
 
 def memory_put_profile(text: str) -> None:
@@ -490,7 +528,7 @@ def memory_block(profile: str, notes: list) -> str:
     """What a scheduled task's system message gets (the chat page writes the same wording)."""
     parts = []
     if profile.strip():
-        parts.append("What the person asked you to remember about them (their saved profile):\n"
+        parts.append("What you remember about the person (their saved profile):\n"
                      + profile.strip())
     for n in notes:
         parts.append("Their saved note \"%s\":\n%s" % (n["title"], n["text"]))
@@ -569,8 +607,20 @@ def credentials() -> tuple:
     return base.rstrip("/"), key
 
 
-def key_hash(key: str) -> str:
+def home_token(key: str) -> str:
+    """What devices show the home base instead of the key: SHA-256 of "mtplx-home:" + key.
+    Not the plain SHA-256 of the key: the host stores exactly that for every key
+    (router-keys.json), and a home base may be on the internet (--public)."""
+    return hashlib.sha256(("mtplx-home:" + key).encode("utf-8")).hexdigest()
+
+
+def host_hash(key: str) -> str:
+    """The plain SHA-256 the host stores, which home bases accepted until the 2026-12-09 update. Only
+    used to upgrade an old homebase.json and to tell an out-of-date page or plugin to update."""
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+LOCK_TRIES, LOCK_WINDOW, LOCK_FOR = 10, 600, 900   # 10 wrong keys in 10 minutes: locked 15 minutes
 
 
 # ---------------------------------------------------------------------- HTTP client
@@ -1034,17 +1084,49 @@ def chat_delete(cid: str) -> None:
 # ---------------------------------------------------------------------- home base server
 
 class Home:
-    def __init__(self, conf: dict):
+    def __init__(self, conf: dict, legacy: str = ""):
         self.owner = conf["owner"]
+        self.legacy = legacy                # the old-style hash of the owner's key, if known
         self.origins = set(conf.get("origins") or DEFAULT_ORIGINS)
         self.running = set()
         self.lock = threading.Lock()
+        self.fails = {}                     # client -> times of wrong keys
+        self.locked = {}                    # client -> locked until
+
+    def check(self, header: str) -> str:
+        """Returns ok, old or wrong. "old" is the owner's key sent the way pages and plugins
+        did until the 2026-12-09 update: refused, but not counted as a wrong try."""
+        tok = header[7:].strip().lower() if header.lower().startswith("bearer ") else ""
+        if tok.startswith("mtr_"):
+            tok = home_token(header[7:].strip())
+        if tok and hmac.compare_digest(tok, self.owner):
+            return "ok"
+        if tok and self.legacy and hmac.compare_digest(tok, self.legacy):
+            return "old"
+        return "wrong"
 
     def authorized(self, header: str) -> bool:
-        tok = header[7:].strip() if header.lower().startswith("bearer ") else ""
-        if tok.startswith("mtr_"):
-            tok = key_hash(tok)
-        return bool(tok) and hmac.compare_digest(tok.lower(), self.owner)
+        return self.check(header) == "ok"
+
+    def is_locked(self, client: str) -> bool:
+        with self.lock:
+            until = self.locked.get(client, 0)
+            if until and until <= now():
+                self.locked.pop(client, None)
+                until = 0
+            return bool(until)
+
+    def wrong_try(self, client: str) -> None:
+        t = now()
+        with self.lock:
+            tries = [x for x in self.fails.get(client, []) if x > t - LOCK_WINDOW] + [t]
+            self.fails[client] = tries
+            if len(tries) >= LOCK_TRIES:
+                self.locked[client] = t + LOCK_FOR
+                self.fails.pop(client, None)
+                log("locked out %s for %d minutes after %d wrong keys" % (client, LOCK_FOR // 60, len(tries)))
+            if len(self.fails) > 10000:     # never grow without bound
+                self.fails.clear()
 
     def start_run(self, sid: str) -> bool:
         with self.lock:
@@ -1163,7 +1245,18 @@ def make_handler(home: Home):
                     return self.send(200, {"app": "mtplx-home", "version": VERSION})
                 if parts[:1] != ["api"]:
                     return self.send(404, {"error": "not found"})
-                if not home.authorized(self.headers.get("Authorization", "")):
+                # tailscale serve/funnel is the only thing that can reach 127.0.0.1 here, and it
+                # names the real client in X-Forwarded-For
+                client = (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
+                if home.is_locked(client):
+                    return self.send(429, {"error": "too many wrong keys: try again in 15 minutes"})
+                who = home.check(self.headers.get("Authorization", ""))
+                if who == "old":
+                    return self.send(401, {"error": "update needed: reload the chat page, or run the MTPLX "
+                                                    "installer again with --update", "update": True})
+                if who != "ok":
+                    if self.headers.get("Authorization"):   # a wrong key; no key at all (scanners) is not a try
+                        home.wrong_try(client)
                     return self.send(401, {"error": "this home base belongs to someone else"})
                 return self.api(method, parts[1:], urllib.parse.parse_qs(u.query))
             except Fail as e:
@@ -1251,7 +1344,20 @@ def serve(port: Optional[int] = None, ready=None) -> None:
     conf = read_json(HB_CONF, None)
     if not conf or not conf.get("owner"):
         raise Fail("this Mac is not set up as a home base: run `mtplx-assist home setup`")
-    home = Home(conf)
+    try:
+        _, key = credentials()
+    except Fail:
+        key = ""
+    if conf.get("auth") != 2:
+        # set up before the 2026-12-09 update, when the owner was the plain hash the host also stores:
+        # switch it to the home base's own code (the key is here anyway, for schedules)
+        if key and conf["owner"] in (host_hash(key), home_token(key)):
+            conf.update(owner=home_token(key), auth=2)
+            atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
+            log("home base: switched to its own sign-in code (pages and plugins need their latest update)")
+        else:
+            raise Fail("this home base was set up by an older version: run mtplx-homebase-install.sh again")
+    home = Home(conf, host_hash(key) if key else "")
     port = port if port is not None else (conf.get("port") or DEFAULT_PORT)
     srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(home))
     srv.daemon_threads = True
@@ -1265,7 +1371,7 @@ def serve(port: Optional[int] = None, ready=None) -> None:
 def home_setup(port: int, origins: list, quiet: bool = False) -> None:
     base, key = credentials()
     conf = read_json(HB_CONF, {})
-    conf.update({"owner": key_hash(key), "port": port, "host": base,
+    conf.update({"owner": home_token(key), "auth": 2, "port": port, "host": base,
                  "origins": sorted(set(origins or conf.get("origins") or DEFAULT_ORIGINS)),
                  "created": conf.get("created") or now()})
     atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
@@ -1337,7 +1443,7 @@ def home_stop() -> None:
 
 def remote_call(method: str, route: str, body=None):
     _, key = credentials()
-    st, v = http(method, remote_home() + route, key_hash(key), body, timeout=30)
+    st, v = http(method, remote_home() + route, home_token(key), body, timeout=30)
     if st == 401:
         raise Fail("your home base did not accept this key")
     if st >= 400:
@@ -1457,7 +1563,7 @@ def main(argv: list) -> int:
                 raise Fail("give the address like https://<computer>.<tailnet>.ts.net")
             _, key = credentials()
             try:
-                st, v = http("GET", url + "/api/info", key_hash(key), timeout=10)
+                st, v = http("GET", url + "/api/info", home_token(key), timeout=10)
             except OSError as e:
                 raise Fail("could not reach %s (%s); is this computer on your tailnet?" % (url, e))
             if st == 401:
@@ -1613,6 +1719,10 @@ def selftest() -> int:
         ok(memory_save("one more fact here")["full"] == "profile", "profile full")
         PROFILE.write_text("- Prefers short answers\n- Lives in Seattle\n")
         ok(memory_forget("seattle")["removed"] == 1 and "Seattle" not in read_profile(), "forget a line")
+        ok(memory_save("prefers  SHORT answers").get("already") and read_profile().count("hort answers") == 1,
+           "a fact already saved is not saved twice")
+        ok(memory_forget("short")["lines"] == ["- Prefers short answers"], "forget says which lines went")
+        memory_save("Prefers short answers")
         ok([x["title"] for x in memory_search("what to plant in my garden beds")] == ["Garden"], "search")
         ok(memory_search("quarterly taxes") == [], "search miss")
         ok(memory_forget("", "Garden")["deleted"] == "Garden" and not list_notes(), "delete note")
@@ -1668,8 +1778,8 @@ def selftest() -> int:
         ok(r["status"] == "error" and "may not use" in r["error"], "unknown model reported")
         ok(remove_schedule(bad["id"]) and not remove_schedule(bad["id"]), "remove")
 
-        # --- home base server
-        atomic_write(HB_CONF, json.dumps({"owner": key_hash(KEY), "port": 0, "origins": DEFAULT_ORIGINS}))
+        # --- home base server (set up the old way: the plain hash the host stores; serve upgrades it)
+        atomic_write(HB_CONF, json.dumps({"owner": host_hash(KEY), "port": 0, "origins": DEFAULT_ORIGINS}))
         box = {}
         started = threading.Event()
 
@@ -1679,14 +1789,29 @@ def selftest() -> int:
         threading.Thread(target=serve, kwargs={"port": 0, "ready": ready}, daemon=True).start()
         started.wait(5)
         hb = "http://127.0.0.1:%d" % box["port"]
-        H = key_hash(KEY)
+        H = home_token(KEY)
+        conf = read_json(HB_CONF, {})
+        ok(conf.get("owner") == H and conf.get("auth") == 2, "an old setup is upgraded to the home base's own code")
 
         st, v = http("GET", hb + "/api/ping")
         ok(st == 200 and v["app"] == "mtplx-home", "ping without a key")
         ok(http("GET", hb + "/api/info")[0] == 401, "no key: 401")
-        ok(http("GET", hb + "/api/info", key_hash("mtr_someone_else_123"))[0] == 401, "someone else's key: 401")
-        ok(http("GET", hb + "/api/info", H)[0] == 200, "key hash accepted")
-        ok(http("GET", hb + "/api/info", KEY)[0] == 200, "raw key accepted too (hashed on arrival)")
+        ok(http("GET", hb + "/api/info", home_token("mtr_someone_else_123"))[0] == 401, "someone else's key: 401")
+        ok(http("GET", hb + "/api/info", H)[0] == 200, "the home base code accepted")
+        ok(http("GET", hb + "/api/info", KEY)[0] == 200, "raw key accepted too (turned into the code on arrival)")
+        st, v = http("GET", hb + "/api/info", host_hash(KEY))
+        ok(st == 401 and v.get("update"), "the hash the host stores is refused (with 'update needed')")
+        XF = {"X-Forwarded-For": "203.0.113.9"}
+        for _ in range(12):
+            http("GET", hb + "/api/info", host_hash(KEY), headers=XF)
+        ok(http("GET", hb + "/api/info", H, headers=XF)[0] == 200, "an out-of-date page is never locked out")
+        for _ in range(LOCK_TRIES):
+            http("GET", hb + "/api/info", home_token("mtr_guess_000000000"), headers=XF)
+        st, v = http("GET", hb + "/api/info", H, headers=XF)
+        ok(st == 429, "10 wrong keys: that client is locked out, even with the right key")
+        ok(http("GET", hb + "/api/info", H, headers={"X-Forwarded-For": "198.51.100.7"})[0] == 200,
+           "other clients still get in")
+        box["home"].locked.clear()
 
         req = urllib.request.Request(hb + "/api/memory", method="OPTIONS", headers={
             "Origin": "https://luckysourdough.com", "Access-Control-Request-Method": "GET",
@@ -1852,7 +1977,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-step "4. Reachable from your own tailnet"
+step "4. Reachable from your devices"
 # ---------------------------------------------------------------------------
 ADDR="" NAME=""
 SERVE_CMD="${TS:-tailscale} serve --bg http://127.0.0.1:$PORT"
@@ -1884,6 +2009,41 @@ else
           info "skipped. When you are ready, run: $SERVE_CMD"
         fi ;;
     esac
+  fi
+fi
+PUBLIC_NOW=no
+if [ -n "$ADDR" ]; then
+  PUBLIC_NOW="$(funnel_on)"
+  WANT="$PUBLIC"
+  if [ -z "$WANT" ] && [ "$PUBLIC_NOW" = "yes" ]; then WANT=yes; fi    # keep what is there
+  if [ -z "$WANT" ] && [ "$YES" != "1" ] && have_tty; then
+    info "Your phone and other devices can reach it without Tailscale if you also put it on the"
+    info "internet (Tailscale Funnel). It still opens only with your key, and 10 wrong keys lock a"
+    info "device out for 15 minutes, but anyone who gets your key could read your memory and chats."
+    if ask_no "Also make it reachable from the internet?"; then WANT=yes; else WANT=no; fi
+  fi
+  WANT="${WANT:-no}"
+  if [ "$WANT" = "yes" ] && [ "$PUBLIC_NOW" != "yes" ]; then
+    if "$TS" funnel --bg "http://127.0.0.1:$PORT" >/dev/null 2>"$MTPLX/logs/funnel.err" && [ "$(funnel_on)" = "yes" ]; then
+      PUBLIC_NOW=yes
+      ok "also on the internet at $ADDR (it opens only with your key)"
+    else
+      warn "Tailscale Funnel did not turn on: $(tr '\n' ' ' < "$MTPLX/logs/funnel.err" | cut -c1-200)"
+      info "it may need allowing in your tailnet's access controls (Funnel); it stays on your tailnet only."
+    fi
+  elif [ "$WANT" = "no" ] && [ "$PUBLIC_NOW" = "yes" ]; then
+    "$TS" funnel --https=443 off >/dev/null 2>&1 || true
+    "$TS" serve --bg "http://127.0.0.1:$PORT" >/dev/null 2>&1 || true
+    if [ "$(funnel_on)" = "no" ] && [ "$(serve_state)" = "ours" ]; then
+      PUBLIC_NOW=no
+      ok "on your tailnet only again (Funnel is off)"
+    else
+      warn "could not turn Funnel off; see: $TS serve status"
+    fi
+  elif [ "$PUBLIC_NOW" = "yes" ]; then
+    ok "also on the internet (it opens only with your key; --private turns that off)"
+  else
+    info "on your tailnet only. To reach it from a phone without Tailscale: run this again with --public"
   fi
 fi
 if [ -n "$ADDR" ] && [ -z "${MTPLX_NO_LAUNCHD:-}" ]; then
@@ -1925,6 +2085,9 @@ step "Done"
 SHOWN="${ADDR:-https://${NAME:-<this Mac>.<your tailnet>.ts.net}}"
 echo "  Your home base:  $SHOWN"
 if [ -z "$ADDR" ]; then echo "                   (it answers there once tailscale serve is on: step 4)"; fi
+if [ "$PUBLIC_NOW" = "yes" ]; then
+  echo "                   (on the internet too: your phone does not need Tailscale for it)"
+fi
 echo "  Chat page:       Settings → Home base → paste the address → Connect"
 echo "  OpenCode on your other computers: /memory home $SHOWN, then /memory on, restart OpenCode"
 echo "  OpenCode on this Mac: just /memory on (it reads the same files)"

@@ -91,7 +91,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-09-2304"
+INSTALLER_VERSION="2026-12-09-2343"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -2135,7 +2135,9 @@ cat > "$MEMORY_PLUGIN_DIR/index.js" <<'MTPLX_MEM_INDEX'
 //   memory_recall   once, before its first reply in a conversation: your short profile
 //                   and the names of your project notes
 //   memory_search   the project notes that match a task, only when it is related
-//   memory_save     add a fact, only when you ask it to remember something
+//   memory_save     add a fact: when you ask it to remember something, and on its own when
+//                   it learns something lasting about you or a project (it tells you in one
+//                   line each time, so you can say "forget that")
 //   memory_forget   remove a fact or a whole note
 //
 // Where memory lives: plain files you can edit by hand, ~/.mtplx/memory/profile.md and
@@ -2149,8 +2151,9 @@ cat > "$MEMORY_PLUGIN_DIR/index.js" <<'MTPLX_MEM_INDEX'
 // conversation started with stays the same until it ends and the host keeps reusing its
 // prompt cache. memory_save changes therefore apply from the next conversation.
 //
-// The home base is asked with a hash of your key (SHA-256), never the key itself, so
-// your key still goes only to the shared host. The MTPLX installer fills in KEY below
+// The home base is asked with a code made from your key (SHA-256 of "mtplx-home:" + key),
+// never the key itself, so your key still goes only to the shared host. It is not the plain
+// hash of the key, because the host stores that, and a home base may be on the internet. The MTPLX installer fills in KEY below
 // (it is only needed for a home base; memory on this computer works without it).
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -2185,7 +2188,7 @@ const homeBase = () => {
   const u = String(readState().homeBase || "").trim().replace(/\/+$/, "");
   return /^https?:\/\/[^\s/]+$/i.test(u) ? u : "";
 };
-const keyHash = () => createHash("sha256").update(KEY).digest("hex");
+const homeToken = () => createHash("sha256").update("mtplx-home:" + KEY).digest("hex");
 const keySet = () => !KEY.includes("__MTPLX_");
 
 // ------------------------------------------------------------------ note format
@@ -2212,6 +2215,9 @@ function parseNote(slug, text) {
   return { slug, title, text: lines.join("\n").trim() };
 }
 const noteFile = (n) => `# ${n.title}\n\n${n.text.trim()}\n`;
+// A save skips a fact that is already a line ("- fact", ignoring case and spacing).
+const hasFact = (text, fact) =>
+  String(text || "").split("\n").some((l) => l.replace(/\s+/g, " ").trim().toLowerCase() === `- ${fact}`.toLowerCase());
 
 // Words for matching: Latin words of 3+ letters (a few common ones dropped) and
 // pairs of neighbouring CJK characters. Title words count three times.
@@ -2284,12 +2290,14 @@ const local = {
   async save(fact, note) {
     if (!note) {
       const cur = readProfile();
+      if (hasFact(cur, fact)) return { ok: true, where: "your profile", already: true };
       const next = (cur ? cur + "\n" : "") + `- ${fact}`;
       if (next.length > PROFILE_MAX) return { ok: false, full: "profile" };
       atomicWrite(PROFILE_FILE, next + "\n");
       return { ok: true, where: "your profile" };
     }
     const n = findNote(listNotes(), note) || { slug: slugify(note), title: String(note).trim(), text: "" };
+    if (hasFact(n.text, fact)) return { ok: true, where: `the note "${n.title}"`, already: true };
     const text = (n.text ? n.text + "\n" : "") + `- ${fact}`;
     if (text.length > NOTE_MAX) return { ok: false, full: n.title };
     atomicWrite(path.join(NOTES_DIR, `${n.slug}.md`), noteFile({ ...n, text }));
@@ -2324,11 +2332,16 @@ async function hb(method, route, body) {
   if (!keySet()) throw new Error("the MTPLX installer has not filled in your key: run it again");
   const res = await fetch(homeBase() + route, {
     method,
-    headers: { Authorization: `Bearer ${keyHash()}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${homeToken()}`, "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(8000),
   });
-  if (res.status === 401 || res.status === 403) throw new Error("the home base did not accept this key");
+  if (res.status === 429) throw new Error("the home base locked out this computer for 15 minutes after wrong keys");
+  if (res.status === 401 || res.status === 403) {
+    const why = await res.json().catch(() => ({}));
+    throw new Error(why?.update ? "the MTPLX plugin is out of date: run the client installer with --update"
+                                : "the home base did not accept this key");
+  }
   if (!res.ok) throw new Error(`the home base answered HTTP ${res.status}`);
   return res.json();
 }
@@ -2377,14 +2390,18 @@ async function homeCommand(arg) {
   let res, info;
   try {
     res = await fetch(url + "/api/info", {
-      headers: { Authorization: `Bearer ${keyHash()}` },
+      headers: { Authorization: `Bearer ${homeToken()}` },
       signal: AbortSignal.timeout(10000),
     });
     info = await res.json().catch(() => ({}));
   } catch (e) {
     say(`could not reach ${url} (${String(e?.message || e).slice(0, 100)}). Is this computer on the same tailnet as your home base, and is it on?`);
   }
-  if (res.status === 401 || res.status === 403) say("that home base did not accept your key: it belongs to someone else");
+  if (res.status === 429) say("that home base locked out this computer for 15 minutes after wrong keys");
+  if (res.status === 401 || res.status === 403) {
+    say(info?.update ? "that home base needs this plugin's latest version: run the client installer with --update"
+                     : "that home base did not accept your key: it belongs to someone else, or it needs updating (run mtplx-homebase-install.sh on it again)");
+  }
   if (!res.ok || info?.app !== "mtplx-home") say(`${url} is not an MTPLX home base (it answered HTTP ${res.status})`);
   writeState({ homeBase: url });
   say(`this computer now uses your home base at ${url}. Restart OpenCode to apply it.${memoryOn() ? "" : " Memory itself is still off: /memory on."}`);
@@ -2444,9 +2461,11 @@ export default Plugin.define({
               : "(none)";
             return {
               content:
-                `The user's profile, saved by them:\n${m.profile || "(nothing saved yet)"}\n\n` +
+                `The user's saved profile:\n${m.profile || "(nothing saved yet)"}\n\n` +
                 `Project notes (look one up with memory_search when a task is about it):\n${notes}\n\n` +
-                "Facts saved during this conversation apply from the next one.",
+                "When you learn something lasting about the user or one of their projects, save it with " +
+                "memory_save and tell them in one short line. Facts saved during this conversation apply " +
+                "from the next one.",
             };
           }),
       });
@@ -2479,10 +2498,15 @@ export default Plugin.define({
         name: "memory_save",
         options: { codemode: false }, // a normal tool call, not hidden behind Code Mode search
         description:
-          "Save one short fact to the user's memory. Only when they ask you to remember something, or state " +
-          "a lasting preference about how you should work. Without `note` it goes in their profile (who they " +
-          "are, how they like answers); with `note` it goes in that project's note, created if needed. Never " +
-          "save passwords, keys or other secrets. Saved facts apply from the next conversation.",
+          "Save one short fact to the user's memory, for future conversations. Save when they ask you to " +
+          "remember something, and also on your own when you learn something lasting: who they are (work, " +
+          "where they live, languages), how they want you to work, or an ongoing project and its key " +
+          "decisions (use `note`). Do not save one-off requests, guesses, things already saved, or private " +
+          "matters such as health, money or relationships unless they ask; never passwords, keys or other " +
+          "secrets. At most 2 saves per reply. Each time you save, tell the user in one short line what you " +
+          "saved, so they can ask you to forget it. Without `note` it goes in their profile (who they are, how " +
+          "they like answers); with `note` it goes in that project's note, created if needed. Saved facts " +
+          "apply from the next conversation.",
         input: {
           type: "object",
           properties: {
@@ -2507,7 +2531,12 @@ export default Plugin.define({
                     : `Not saved: the note "${r.full}" is full. Ask the user what to drop.`,
               };
             }
-            return { content: `Saved to ${r.where}. It applies from the next conversation.` };
+            if (r.already) return { content: `That is already saved in ${r.where}; nothing changed.` };
+            return {
+              content:
+                `Saved to ${r.where}. Tell the user in one short line what you saved (they can ask you to ` +
+                "forget it). It applies from the next conversation.",
+            };
           }),
       });
       editor.add({

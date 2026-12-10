@@ -114,8 +114,9 @@ current plugin API (the installer's `--update` installs it).
 
 ### Memory, schedules and a home base (opt-in, on your own machines)
 
-OpenCode can remember what you ask it to: type `/memory on`. The client installer adds
-only this plugin, and it does nothing until you turn it on.
+OpenCode can remember things about you: type `/memory on`. It saves what you ask it to,
+and lasting facts it learns on its own, and tells you in one line each time it saves. The
+client installer adds only this plugin, and it does nothing until you turn it on.
 
 An always-on Mac of yours can also be a **home base** that keeps your memory, chats and
 schedules for all your devices. It has a separate installer, `mtplx-homebase-install.sh`,

@@ -31,6 +31,12 @@ first time it connects, and the files are the same format at every level.
 2. Tell it what to remember: "remember that I prefer short answers", or "remember for my
    garden project that tomatoes are in bed 2".
 
+It also saves on its own when it learns something lasting: who you are, how you like
+answers, or an ongoing project and its decisions. Each time, it tells you in one line what it
+saved, so you can say "forget that". It doesn't save one-off requests, or private matters
+such as health or money unless you ask, and it never saves passwords or keys. A fact that is
+already saved is never saved twice.
+
 With memory on, the agent loads your short profile once at the start of each conversation
 and looks up a project note only when the task is about that project. A conversation keeps
 the memory it started with, so the host can keep reusing its prompt cache. Things saved
@@ -56,6 +62,15 @@ Settings → **Memory**: tick "Use memory in new chats", write a few lines about
 and add project notes. The **Memory** button next to the message box turns it on and off.
 Under the first reply of a chat, "Used 2 memories" shows what it started with; you can
 remove a wrong note right there.
+
+The model saves things too, the same way as in OpenCode: what you ask it to remember, and
+lasting facts it learns. Each save shows under its reply ("Saved to your profile: …") with
+**Undo**, and "forget that I'm vegetarian" removes it, also with Undo.
+
+Without a home base, the chat page keeps memory only in that browser. Your other devices
+don't see it, and it's lost if the browser's data for the site is cleared (Safari also clears
+it after about 7 days without a visit). Settings says so. With a home base, every device
+shares it.
 
 ## Schedules (on a Mac)
 
@@ -89,7 +104,8 @@ runs when it wakes), and macOS shows a notification when the result is ready.
 ## Home base (an always-on Mac)
 
 You need one Mac that stays on, logged in to Tailscale on your own tailnet. Your other
-devices must be on that tailnet too. OpenCode doesn't have to be installed on it.
+devices must be on that tailnet too, unless you make the home base public (below). OpenCode
+doesn't have to be installed on it.
 
 1. Download `mtplx-homebase-install.sh` (from the same release as the client installer)
    and run it on that Mac:
@@ -103,6 +119,7 @@ devices must be on that tailnet too. OpenCode doesn't have to be installed on it
      127.0.0.1 only;
    - offers to run `tailscale serve`, which makes the home base reachable from your own
      tailnet only. It never changes a serve setup that is already there;
+   - asks whether to put it on the internet too (default no; see below);
    - checks the power settings below, and prints your home base's address,
      `https://<this-mac>.<your-tailnet>.ts.net`.
 2. If the installer flagged them, change these settings in System Settings → Energy:
@@ -118,6 +135,21 @@ devices must be on that tailnet too. OpenCode doesn't have to be installed on it
 
 Re-run the installer any time to update `mtplx-assist`; your data stays.
 
+### Without Tailscale on your phone (public home base)
+
+`./mtplx-homebase-install.sh --public` also puts the home base on the internet (Tailscale
+Funnel), at the same address, so your phone and other devices reach it without Tailscale.
+`--private` makes it tailnet-only again. What protects it then:
+
+- It opens only with a code made from your key. That code is not the hash of your key the
+  shared host stores, so even someone who could read the host's key list can't open it.
+- 10 wrong keys from one device in 10 minutes lock that device out for 15 minutes.
+- The connection is encrypted all the way to your Mac; Tailscale can't read it.
+
+The risk: anyone who gets your key (for example from a browser where you ticked "Remember
+me") can read your memory and chats. On your tailnet only, they would also need one of your
+devices. If your key leaks, ask the host admin for a new one and run the installer again.
+
 With a home base, your memory, chat history and schedules live on it. Schedules run there
 at any hour, and each result shows up in the chat page as a chat. You can add schedules
 from the chat page too (Settings → Schedules).
@@ -130,7 +162,7 @@ it is back.
 To remove it: `./mtplx-homebase-install.sh --uninstall`. This:
 - stops the home base and its schedule jobs;
 - removes `mtplx-assist` and the copy of your key;
-- turns off the `tailscale serve` setting it added.
+- turns off the `tailscale serve` setting it added (and Funnel, if it was on).
 
 Your memory, chats and schedules stay in `~/.mtplx`.
 
@@ -141,8 +173,8 @@ Your memory, chats and schedules stay in `~/.mtplx`.
 | Your memory | only inside a chat request, like anything you type; never stored | stored |
 | Your chats | never stored (a reply being written is kept, locked to your key, until it reaches you) | stored |
 | Your schedules | each run is one background request under your key | stored, and it runs them |
-| Your key | checks it on every request | needs it to run schedules; your devices open the home base with a hash of the key, never the key itself |
-| Who can reach it | everyone with a key | only your own Tailscale devices, and only with your key |
+| Your key | checks it on every request | needs it to run schedules; your devices open the home base with a code made from the key, never the key itself |
+| Who can reach it | everyone with a key | your own Tailscale devices, with your key; with `--public`, anyone on the internet who has your key |
 
 A home base is only as safe as its Mac: turn on FileVault and keep the Mac account to yourself.
 
@@ -160,13 +192,23 @@ Mac for now.
   system Python 3.9). Only `mtplx-homebase-install.sh` carries a copy of it, so people
   who just use the host never get it.
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 74 offline checks: a fake host, a temporary
+- `python3 mtplx-assist.py selftest` runs 81 offline checks: a fake host, a temporary
   `~/.mtplx`, and the real home base server on a spare port.
 - Test the home base installer without touching launchd or Tailscale:
   `HOME=<scratch> MTPLX_NO_LAUNCHD=1 ./mtplx-homebase-install.sh --no-serve`.
+- Devices open the home base with `SHA-256("mtplx-home:" + key)` (`home_token` in
+  `mtplx-assist.py`, `homeToken` in the plugin, `S.homeToken` in `chat.js`), never the plain
+  SHA-256 of the key: the host stores that in `router-keys.json`. A home base set up before
+  2026-12-09's update switches itself over when it starts; an out-of-date page or plugin
+  gets "update needed" and is not counted as a wrong try.
 - The memory tools are plain tool calls (`options: {codemode: false}`). OpenCode 2.4.5
   otherwise hides plugin tools behind Code Mode's `search`, and the agent would rarely
   load the profile.
-- Note format, size limits and the matching rule (words of 3+ letters and CJK character
-  pairs; a title word counts three times) are the same in the plugin, `mtplx-assist.py`
-  and the chat page (`timeshare-website/chat.js`). Change all three together.
+- Note format, size limits, the matching rule (words of 3+ letters and CJK character
+  pairs; a title word counts three times) and the save rule (a fact already saved as a
+  `- fact` line is skipped) are the same in the plugin, `mtplx-assist.py` and the chat page
+  (`timeshare-website/chat.js`). Change all three together.
+- The chat page has no tool calls in plain chat, so its model saves by ending a reply with
+  `<remember>fact</remember>` (or `note="…"`) or `<forget>words</forget>`. The page hides
+  the tags, applies them once when the reply finishes on the device that sent it, and shows
+  each with Undo. Scheduled tasks get the memory but no saving instructions.
