@@ -6,8 +6,8 @@
 //                   and the names of your project notes
 //   memory_search   the project notes that match a task, only when it is related
 //   memory_save     add a fact: when you ask it to remember something, and on its own when
-//                   you tell it something lasting about you or a project, never what it only
-//                   looked up with tools (it tells you in one line each time: "forget that")
+//                   it learns something lasting about you or a project (it tells you in one
+//                   line each time, so you can say "forget that")
 //   memory_forget   remove a fact or a whole note
 //
 // Where memory lives: plain files you can edit by hand, ~/.mtplx/memory/profile.md and
@@ -333,8 +333,8 @@ export default Plugin.define({
               content:
                 `The user's saved profile:\n${m.profile || "(nothing saved yet)"}\n\n` +
                 `Project notes (look one up with memory_search when a task is about it):\n${notes}\n\n` +
-                "When the user tells you something lasting about themselves or one of their projects, save it " +
-                "with memory_save and tell them in one short line (never what you only looked up with tools). Facts saved during this conversation apply " +
+                "When you learn something lasting about the user or one of their projects, save it with " +
+                "memory_save and tell them in one short line. Facts saved during this conversation apply " +
                 "from the next one.",
             };
           }),
@@ -369,12 +369,10 @@ export default Plugin.define({
         options: { codemode: false }, // a normal tool call, not hidden behind Code Mode search
         description:
           "Save one short fact to the user's memory, for future conversations. Save when they ask you to " +
-          "remember something, and also on your own when they tell you something lasting: who they are " +
-          "(work, where they live, languages), how they want you to work, or an ongoing project and its key " +
-          "decisions (use `note`). Only save what the user told you or decided with you, never details you " +
-          "looked up with tools, in files or on the web. Do not save one-off requests, guesses, things already " +
-          "saved, or private matters such as health, money, investments or relationships unless they ask; " +
-          "never passwords, keys or other secrets. At most 2 saves per reply. Each time you save, tell the user in one short line what you " +
+          "remember something, and also on your own when you learn something lasting: who they are (work, " +
+          "where they live, languages), how they want you to work, or an ongoing project and its key " +
+          "decisions (use `note`). Do not save one-off requests, guesses or things already saved; never " +
+          "passwords, keys or other secrets. At most 2 saves per reply. Each time you save, tell the user in one short line what you " +
           "saved, so they can ask you to forget it. Without `note` it goes in their profile (who they are, how " +
           "they like answers); with `note` it goes in that project's note, created if needed. Saved facts " +
           "apply from the next conversation.",

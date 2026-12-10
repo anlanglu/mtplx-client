@@ -32,11 +32,10 @@ every level.
 2. Tell it what to remember: "remember that I prefer short answers", or "remember for my
    garden project that tomatoes are in bed 2".
 
-It also saves on its own when you tell it something lasting: who you are, how you like
-answers, or an ongoing project and its decisions. It saves only what you told it, never what
-it looked up with tools, in files or on the web. Each time, it tells you in one line what it
-saved, so you can say "forget that". It doesn't save one-off requests, or private matters
-such as health, money or investments unless you ask, and it never saves passwords or keys. A fact that is
+It also saves on its own when it learns something lasting: who you are, how you like
+answers, or an ongoing project and its decisions, including things it finds with its tools.
+Each time, it tells you in one line what it saved, so you can say "forget that". It doesn't
+save one-off requests, and it never saves passwords or keys. A fact that is
 already saved is never saved twice.
 
 With memory on, the agent loads your short profile once at the start of each conversation
@@ -60,14 +59,12 @@ files on this computer. This works on Windows too.
 
 ## Memory on the chat page
 
-Settings → **Memory**: tick "Use memory in new chats", write a few lines about yourself,
-and add project notes. The **Memory** button next to the message box turns it on and off.
-Under the first reply of a chat, "Used 2 memories" shows what it started with; you can
-remove a wrong note right there.
-
-The model saves things too, the same way as in OpenCode: what you ask it to remember, and
-lasting facts it learns. Each save shows under its reply ("Saved to your profile: …") with
-**Undo**, and "forget that I'm vegetarian" removes it, also with Undo.
+Settings → **Memory**: tick "Use memory in new chats", or use the **Memory** button next to
+the message box. There is nothing to fill in: memory is handled in the chat, the same way as
+in OpenCode. The model saves what you ask it to remember and lasting facts it learns; each
+save shows under its reply ("Saved to your profile: …") with **Undo**, and "forget that I'm
+vegetarian" removes it, also with Undo. Settings shows how much is saved. Under the first
+reply of a chat, "Used 2 memories" shows what it started with.
 
 Without a home base, the chat page keeps memory only in that browser. Your other devices
 don't see it, and it's lost if the browser's data for the site is cleared (Safari also clears
