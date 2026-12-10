@@ -112,6 +112,16 @@ the conversation; OpenCode shows it in an error-styled box, nothing is wrong.
 The switch is the file `~/.mtplx/client-state.json`. Needs OpenCode 2.x with the
 current plugin API (the installer's `--update` installs it).
 
+### Memory, schedules and a home base (opt-in, on your own machines)
+
+OpenCode can remember what you ask it to: type `/memory on`. The client installer adds
+only this plugin, and it does nothing until you turn it on.
+
+An always-on Mac of yours can also be a **home base** that keeps your memory, chats and
+schedules for all your devices. It has a separate installer, `mtplx-homebase-install.sh`,
+that you run on that one Mac only. None of this is stored on the shared host. How to:
+[MEMORY_AND_SCHEDULES.md](MEMORY_AND_SCHEDULES.md).
+
 ## Prerequisites
 
 1. **Tailscale access** — your machine must be in the host's tailnet. The

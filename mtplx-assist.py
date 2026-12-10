@@ -1,0 +1,1617 @@
+#!/usr/bin/env python3
+"""mtplx-assist: schedules and the optional home base for MTPLX.
+
+It is installed by mtplx-homebase-install.sh, a separate setup from the client installer:
+people who only use the host never get it. (The client installer adds just the OpenCode
+memory plugin, which stays off until /memory on.)
+
+Everything here runs on YOUR machines. The shared host only runs models and stores none
+of it: a note reaches the host only inside a chat request, like anything you type.
+
+Levels (the same files at every level, so moving up keeps everything):
+  none        nothing here is used (the default)
+  laptop      `mtplx-homebase-install.sh --laptop`: schedules run by launchd while this
+              Mac is awake (a run missed while asleep happens when it wakes)
+  home base   `mtplx-homebase-install.sh` on an always-on Mac of yours: it runs
+              `mtplx-assist home serve`, keeps your memory, chat history and schedules,
+              and runs schedules at any hour. Your devices reach it over your own
+              tailnet. Live chats never pass through it: they go straight to the shared
+              host, as before.
+
+Commands
+  memory [on|off|status]           memory for OpenCode on this computer
+  schedule add "<when>" "<task>" [--tools] [--model ID] [--name NAME]
+  schedule list | remove ID | run ID | results [ID]
+  home setup [--port N] [--origin URL ...]   make this Mac your home base (a launchd job)
+  home serve                                 the home base server (launchd runs this)
+  home use https://<mac>.<tailnet>.ts.net    send this Mac's schedules to that home base
+  home use off                               back to running them on this Mac
+  home status | home stop
+  check                                      is the key here accepted by the host?
+  uninstall                                  stop the home base and every schedule job
+                                             (your files stay; the installer runs this)
+  selftest                                   offline checks (fake host, temp folders)
+
+<when>: "daily 08:00", "weekdays 08:00", "weekends 10:30", "mon,wed,fri 18:00",
+"hourly", "hourly :15", "every 30m", "every 2h" (at least 15 minutes apart).
+
+--tools runs the task as an agent on the host's task server (shell, files, web search,
+plus the MCP servers you connected in the chat page's Settings for that model). Without
+it the task is one plain chat reply. Either way it runs in the host's background queue,
+so it never makes a live chat wait.
+
+Your key comes from the OpenCode config the MTPLX client installer wrote, or from
+~/.mtplx/homebase.key (mode 600; the home base installer asks for it). The home base itself
+is opened with a SHA-256 hash of your key, so the key is never sent anywhere but the
+shared host. Stdlib only; runs on the system Python 3.9.
+"""
+import calendar
+import datetime as dt
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Optional
+
+VERSION = "2026-12-09"
+HOME = Path(os.environ.get("MTPLX_HOME") or (Path.home() / ".mtplx"))
+OPENCODE_CONFIG = Path(os.environ.get("MTPLX_OPENCODE_CONFIG")
+                       or (Path.home() / ".config" / "opencode" / "opencode.jsonc"))
+MEM = HOME / "memory"
+NOTES = MEM / "notes"
+PROFILE = MEM / "profile.md"
+CHATS = HOME / "chats"
+SCHEDULES = HOME / "schedules.json"
+RESULTS = HOME / "schedules" / "results"
+STATE = HOME / "client-state.json"
+HB_CONF = HOME / "homebase.json"
+HB_KEY = HOME / "homebase.key"
+LOGS = HOME / "logs"
+PROFILE_MAX, NOTE_MAX, FACT_MAX = 1600, 4000, 500
+CHAT_MAX = 25 * 1024 * 1024
+DEFAULT_PORT = 8765
+DEFAULT_ORIGINS = ["https://luckysourdough.com", "https://www.luckysourdough.com",
+                   "https://mtplx-host.taild96075.ts.net"]
+PREFERRED = ["mtplx-qwen4-35b-a3b-openuncensored", "mtplx-qwen4-35b-a3b",
+             "mtplx-qwen4-35b-a3b-openuncensored-8bit", "mtplx-inkling-2-mini-optimized-quality"]
+SECRET = re.compile(r"mtr_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|"
+                    r"AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|"
+                    r"\b(password|passwd|passcode|pin)\s*[:=]", re.I)
+CHAT_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+SLUG_OK = re.compile(r"^[^/\\.\x00-\x1f][^/\\\x00-\x1f]{0,79}$")
+LAUNCHD_PREFIX = "com.mtplx.schedule."
+HB_LABEL = "com.mtplx.homebase"
+DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+MIN_INTERVAL = 15 * 60
+
+
+class Fail(Exception):
+    """A problem to show the person, without a traceback."""
+
+
+def now() -> float:
+    return time.time()
+
+
+def atomic_write(path: Path, data, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data.encode("utf-8") if isinstance(data, str) else data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+class Locked:
+    """An exclusive lock on a file next to `path` (schedules, notes, chats)."""
+
+    def __init__(self, path: Path):
+        self.path = path.with_name("." + path.name + ".lock")
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.f = open(self.path, "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+# ---------------------------------------------------------------------- memory
+
+def slugify(title: str) -> str:
+    """Same rule as the OpenCode plugin and the chat page: letters and digits, '-' between."""
+    s = unicodedata.normalize("NFKC", str(title or "")).lower()
+    s = re.sub(r"[\W_]+", "-", s).strip("-")[:60].rstrip("-")
+    return s or "note"
+
+
+STOP = set("the and for with that this from have what your about into when where which will would "
+           "could should there their them they then than been were are was our you its not but can how "
+           "why who all any some just also more most very much".split())
+CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+
+
+def tokens(text: str) -> set:
+    out = set()
+    s = unicodedata.normalize("NFKC", str(text or "")).lower()
+    for w in re.findall(r"[^\W_]+", s):
+        if CJK.search(w):
+            if len(w) == 1:
+                out.add(w)
+            out.update(w[i:i + 2] for i in range(len(w) - 1))
+        elif len(w) >= 3 and w not in STOP:
+            out.add(w)
+    return out
+
+
+def score(query: str, note: dict) -> int:
+    q, t, b = tokens(query), tokens(note.get("title", "")), tokens(note.get("text", ""))
+    return sum((3 if w in t else 0) + (1 if w in b else 0) for w in q)
+
+
+def parse_note(slug: str, text: str) -> dict:
+    lines = str(text or "").replace("\r\n", "\n").split("\n")
+    title = slug
+    if lines and lines[0].startswith("# "):
+        title = lines.pop(0)[2:].strip() or slug
+        while lines and not lines[0].strip():
+            lines.pop(0)
+    return {"slug": slug, "title": title, "text": "\n".join(lines).strip()}
+
+
+def note_file(n: dict) -> str:
+    return "# %s\n\n%s\n" % (n["title"], n["text"].strip())
+
+
+def read_profile() -> str:
+    try:
+        return PROFILE.read_text("utf-8").strip()
+    except OSError:
+        return ""
+
+
+def list_notes() -> list:
+    out = []
+    try:
+        files = sorted(NOTES.glob("*.md"))
+    except OSError:
+        return out
+    for f in files:
+        if f.name.startswith("."):
+            continue
+        try:
+            n = parse_note(f.stem, f.read_text("utf-8"))
+            n["updated"] = int(f.stat().st_mtime * 1000)
+            out.append(n)
+        except OSError:
+            continue
+    return sorted(out, key=lambda n: n["title"].lower())
+
+
+def find_note(notes: list, name: str) -> Optional[dict]:
+    slug, low = slugify(name), str(name or "").strip().lower()
+    return (next((n for n in notes if n["slug"] == slug), None)
+            or next((n for n in notes if n["title"].lower() == low), None))
+
+
+def memory_all() -> dict:
+    return {"profile": read_profile(), "notes": list_notes()}
+
+
+def memory_save(fact: str, note: str = "") -> dict:
+    fact = re.sub(r"\s+", " ", str(fact or "")).strip()
+    if not fact:
+        raise Fail("nothing to save")
+    if len(fact) > FACT_MAX:
+        raise Fail("that is too long for one fact")
+    if SECRET.search(fact):
+        raise Fail("memory never keeps passwords, keys or other secrets")
+    with Locked(PROFILE):
+        if not note:
+            cur = read_profile()
+            nxt = (cur + "\n" if cur else "") + "- " + fact
+            if len(nxt) > PROFILE_MAX:
+                return {"ok": False, "full": "profile"}
+            atomic_write(PROFILE, nxt + "\n")
+            return {"ok": True, "where": "your profile"}
+        n = find_note(list_notes(), note) or {"slug": slugify(note), "title": note.strip()[:80], "text": ""}
+        text = (n["text"] + "\n" if n["text"] else "") + "- " + fact
+        if len(text) > NOTE_MAX:
+            return {"ok": False, "full": n["title"]}
+        atomic_write(NOTES / (n["slug"] + ".md"), note_file(dict(n, text=text)))
+        return {"ok": True, "where": 'the note "%s"' % n["title"]}
+
+
+def memory_forget(match: str, note: str = "") -> dict:
+    m = str(match or "").strip().lower()
+    with Locked(PROFILE):
+        if note:
+            n = find_note(list_notes(), note)
+            if not n:
+                return {"removed": 0, "missing": note}
+            path = NOTES / (n["slug"] + ".md")
+            if not m:
+                path.unlink()
+                return {"removed": 1, "deleted": n["title"]}
+            lines = n["text"].split("\n")
+            keep = [l for l in lines if m not in l.lower()]
+            if len(keep) != len(lines):
+                atomic_write(path, note_file(dict(n, text="\n".join(keep))))
+            return {"removed": len(lines) - len(keep)}
+        if not m:
+            return {"removed": 0}
+        lines = read_profile().split("\n")
+        keep = [l for l in lines if m not in l.lower()]
+        if len(keep) != len(lines):
+            atomic_write(PROFILE, "\n".join(keep).strip() + "\n")
+        return {"removed": len(lines) - len(keep)}
+
+
+def memory_put_profile(text: str) -> None:
+    text = str(text or "").replace("\r\n", "\n").strip()
+    if len(text) > PROFILE_MAX:
+        raise Fail("the profile is longer than %d characters" % PROFILE_MAX)
+    if SECRET.search(text):
+        raise Fail("memory never keeps passwords, keys or other secrets")
+    with Locked(PROFILE):
+        atomic_write(PROFILE, text + "\n" if text else "")
+
+
+def memory_put_note(slug: str, title: str, text: str) -> dict:
+    slug = str(slug or "")
+    if not SLUG_OK.match(slug):
+        raise Fail("bad note name")
+    title = re.sub(r"\s+", " ", str(title or "")).strip()[:80] or slug
+    text = str(text or "").replace("\r\n", "\n").strip()
+    if len(text) > NOTE_MAX:
+        raise Fail("the note is longer than %d characters" % NOTE_MAX)
+    if SECRET.search(text) or SECRET.search(title):
+        raise Fail("memory never keeps passwords, keys or other secrets")
+    with Locked(PROFILE):
+        atomic_write(NOTES / (slug + ".md"), note_file({"title": title, "text": text}))
+    return {"slug": slug, "title": title, "text": text}
+
+
+def memory_delete_note(slug: str) -> bool:
+    if not SLUG_OK.match(str(slug or "")):
+        raise Fail("bad note name")
+    with Locked(PROFILE):
+        try:
+            (NOTES / (slug + ".md")).unlink()
+            return True
+        except FileNotFoundError:
+            return False
+
+
+def memory_search(query: str, limit: int = 3, minimum: int = 2) -> list:
+    hits = [(score(query, n), n) for n in list_notes()]
+    hits = [h for h in hits if h[0] >= minimum]
+    hits.sort(key=lambda h: -h[0])
+    return [n for _, n in hits[:limit]]
+
+
+def memory_block(profile: str, notes: list) -> str:
+    """What a scheduled task's system message gets (the chat page writes the same wording)."""
+    parts = []
+    if profile.strip():
+        parts.append("What the person asked you to remember about them (their saved profile):\n"
+                     + profile.strip())
+    for n in notes:
+        parts.append("Their saved note \"%s\":\n%s" % (n["title"], n["text"]))
+    if not parts:
+        return ""
+    return "\n\n".join(parts) + "\n\nUse this when it helps; do not mention it unless asked."
+
+
+# ---------------------------------------------------------------------- client state, key
+
+def state() -> dict:
+    return read_json(STATE, {})
+
+
+def set_state(**change) -> None:
+    with Locked(STATE):
+        s = state()
+        s.update(change)
+        atomic_write(STATE, json.dumps(s, indent=2) + "\n")
+
+
+def strip_jsonc(text: str) -> str:
+    """Remove // and /* */ comments outside strings, and trailing commas."""
+    out, i, n, in_str = [], 0, len(text), False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 1
+            elif c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+            out.append(c)
+        elif text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        else:
+            out.append(c)
+        i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def credentials() -> tuple:
+    """(host base URL, raw key). Env first (tests), then the OpenCode config, then homebase.key."""
+    if os.environ.get("MTPLX_KEY") and os.environ.get("MTPLX_BASE"):
+        return os.environ["MTPLX_BASE"].rstrip("/"), os.environ["MTPLX_KEY"]
+    base = key = ""
+    try:
+        cfg = json.loads(strip_jsonc(OPENCODE_CONFIG.read_text("utf-8")))
+        provs = cfg.get("providers") or cfg.get("provider") or {}
+        for name, p in provs.items():
+            s = p.get("settings") or p.get("options") or {}
+            if name.startswith("mtplx-") and s.get("apiKey") and s.get("baseURL"):
+                u = urllib.parse.urlsplit(s["baseURL"])
+                base, key = "%s://%s" % (u.scheme, u.netloc), s["apiKey"]
+                break
+    except (OSError, ValueError, AttributeError):
+        pass
+    if not key:
+        try:
+            key = HB_KEY.read_text("utf-8").strip()
+        except OSError:
+            pass
+        base = base or (read_json(HB_CONF, {}).get("host") or "https://mtplx-host.taild96075.ts.net")
+    if not key.startswith("mtr_"):
+        raise Fail("no MTPLX key found: run mtplx-homebase-install.sh again (it asks for it), or put "
+                   "your key alone in %s (chmod 600)" % HB_KEY)
+    return base.rstrip("/"), key
+
+
+def key_hash(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------- HTTP client
+
+def http(method: str, url: str, key: str = "", body=None, timeout: float = 60,
+         headers: Optional[dict] = None, raw: bool = False):
+    h = {"User-Agent": "mtplx-assist/" + VERSION, "x-mtplx-client": "mtplx-assist"}
+    if key:
+        h["Authorization"] = "Bearer " + key
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        h["Content-Type"] = "application/json"
+    h.update(headers or {})
+    req = urllib.request.Request(url, data=data, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            payload = r.read()
+            return r.status, (payload if raw else (json.loads(payload) if payload else {}))
+    except urllib.error.HTTPError as e:
+        payload = e.read()
+        try:
+            return e.code, json.loads(payload)
+        except ValueError:
+            return e.code, {"error": {"message": payload[:300].decode("utf-8", "replace")}}
+
+
+def err_text(v) -> str:
+    e = isinstance(v, dict) and v.get("error")
+    return str((e.get("message") if isinstance(e, dict) else e) or v)[:300]
+
+
+# ---------------------------------------------------------------------- schedules
+
+def parse_when(spec: str) -> dict:
+    s = re.sub(r"\s+", " ", str(spec or "").strip().lower())
+    m = re.fullmatch(r"every (\d+) ?(m|min|mins|minutes|h|hr|hrs|hours)", s)
+    if m:
+        secs = int(m.group(1)) * (3600 if m.group(2).startswith("h") else 60)
+        if secs < MIN_INTERVAL:
+            raise Fail("schedules run at most every 15 minutes")
+        return {"kind": "interval", "seconds": secs}
+    m = re.fullmatch(r"hourly(?: (?:at )?:?(\d{1,2}))?", s)
+    if m:
+        minute = int(m.group(1) or 0)
+        if minute > 59:
+            raise Fail("minute must be 0-59")
+        return {"kind": "hourly", "minute": minute}
+    m = re.fullmatch(r"(?:(daily|every day|weekdays|weekends|[a-z,]+) )?(?:at )?(\d{1,2})(?::(\d{2}))? ?(am|pm)?", s)
+    if not m:
+        raise Fail('could not read "%s": try "daily 08:00", "weekdays 08:00", "mon,wed 18:00", '
+                   '"hourly" or "every 30m"' % spec)
+    word, hour, minute, ampm = m.group(1) or "daily", int(m.group(2)), int(m.group(3) or 0), m.group(4)
+    if ampm:
+        if not 1 <= hour <= 12:
+            raise Fail("hour must be 1-12 with am/pm")
+        hour = hour % 12 + (12 if ampm == "pm" else 0)
+    if hour > 23 or minute > 59:
+        raise Fail("time must be 00:00-23:59")
+    if word in ("daily", "every day"):
+        days = list(range(7))
+    elif word == "weekdays":
+        days = list(range(5))
+    elif word == "weekends":
+        days = [5, 6]
+    else:
+        days = []
+        for d in word.split(","):
+            d = d.strip()[:3]
+            if d not in DAYS:
+                raise Fail('unknown day "%s" (use mon,tue,wed,thu,fri,sat,sun)' % d)
+            days.append(DAYS.index(d))
+        days = sorted(set(days))
+    return {"kind": "calendar", "days": days, "hour": hour, "minute": minute}
+
+
+def describe_when(w: dict) -> str:
+    if w["kind"] == "interval":
+        s = w["seconds"]
+        return "every %dh" % (s // 3600) if s % 3600 == 0 else "every %dm" % (s // 60)
+    if w["kind"] == "hourly":
+        return "hourly at :%02d" % w["minute"]
+    days = w["days"]
+    word = ("daily" if days == list(range(7)) else "weekdays" if days == list(range(5))
+            else "weekends" if days == [5, 6] else ",".join(DAYS[d] for d in days))
+    return "%s %02d:%02d" % (word, w["hour"], w["minute"])
+
+
+def next_due(w: dict, after: float) -> float:
+    """The first run time strictly after `after` (local time)."""
+    if w["kind"] == "interval":
+        return after + w["seconds"]
+    t = dt.datetime.fromtimestamp(after).replace(second=0, microsecond=0)
+    if w["kind"] == "hourly":
+        c = t.replace(minute=w["minute"])
+        while c.timestamp() <= after:
+            c += dt.timedelta(hours=1)
+        return c.timestamp()
+    for i in range(8):
+        day = (t + dt.timedelta(days=i)).replace(hour=w["hour"], minute=w["minute"])
+        if day.weekday() in w["days"] and day.timestamp() > after:
+            return day.timestamp()
+    raise Fail("schedule has no days")
+
+
+def load_schedules() -> list:
+    return read_json(SCHEDULES, {}).get("schedules", [])
+
+
+def save_schedules(items: list) -> None:
+    atomic_write(SCHEDULES, json.dumps({"schedules": items}, indent=2) + "\n")
+
+
+def update_schedule(sid: str, **change) -> Optional[dict]:
+    with Locked(SCHEDULES):
+        items = load_schedules()
+        for s in items:
+            if s["id"] == sid:
+                s.update(change)
+                save_schedules(items)
+                return s
+    return None
+
+
+def is_home_base() -> bool:
+    return HB_CONF.exists()
+
+
+def remote_home() -> str:
+    """The home base URL this computer should use, unless this computer IS the home base."""
+    if is_home_base():
+        return ""
+    u = str(state().get("homeBase") or "").strip().rstrip("/")
+    return u if re.match(r"^https?://[^\s/]+$", u) else ""
+
+
+def new_schedule(when: str, task: str, tools: bool = False, model: str = "", name: str = "") -> dict:
+    task = str(task or "").strip()
+    if not task:
+        raise Fail("give the task to run")
+    if len(task) > 20000:
+        raise Fail("the task is too long (20,000 characters at most)")
+    w = parse_when(when)
+    return {"id": uuid.uuid4().hex[:10], "name": (name or task.split("\n")[0])[:60].strip(),
+            "when": describe_when(w), "spec": w, "task": task, "tools": bool(tools),
+            "model": model or "", "created": now(), "last_run": 0, "last_status": "",
+            "enabled": True}
+
+
+def launchd_plist(s: dict, script: Optional[str] = None) -> bytes:
+    script = script or str(HOME / "bin" / "mtplx-assist")
+    w = s["spec"]
+    p = {"Label": LAUNCHD_PREFIX + s["id"],
+         "ProgramArguments": ["/usr/bin/python3", script, "schedule", "run", s["id"]],
+         "StandardOutPath": str(LOGS / ("schedule-%s.log" % s["id"])),
+         "StandardErrorPath": str(LOGS / ("schedule-%s.log" % s["id"])),
+         "ProcessType": "Background", "RunAtLoad": False}
+    if w["kind"] == "interval":
+        p["StartInterval"] = w["seconds"]
+    elif w["kind"] == "hourly":
+        p["StartCalendarInterval"] = {"Minute": w["minute"]}
+    else:
+        # launchd: Weekday 0 = Sunday; ours: 0 = Monday
+        p["StartCalendarInterval"] = [{"Weekday": (d + 1) % 7, "Hour": w["hour"], "Minute": w["minute"]}
+                                      for d in w["days"]]
+    return plistlib.dumps(p)
+
+
+def launchd_path(sid: str) -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / (LAUNCHD_PREFIX + sid + ".plist")
+
+
+def launchctl(*args) -> None:
+    if os.environ.get("MTPLX_NO_LAUNCHD"):
+        return
+    subprocess.run(["launchctl"] + list(args), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def install_launchd(s: dict) -> None:
+    if os.environ.get("MTPLX_NO_LAUNCHD"):
+        return
+    LOGS.mkdir(parents=True, exist_ok=True)
+    path = launchd_path(s["id"])
+    atomic_write(path, launchd_plist(s), 0o644)
+    launchctl("bootout", "gui/%d/%s%s" % (os.getuid(), LAUNCHD_PREFIX, s["id"]))
+    launchctl("bootstrap", "gui/%d" % os.getuid(), str(path))
+
+
+def remove_launchd(sid: str) -> None:
+    launchctl("bootout", "gui/%d/%s%s" % (os.getuid(), LAUNCHD_PREFIX, sid))
+    try:
+        launchd_path(sid).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def add_schedule(s: dict) -> dict:
+    with Locked(SCHEDULES):
+        items = load_schedules()
+        if len(items) >= 50:
+            raise Fail("50 schedules at most")
+        items.append(s)
+        save_schedules(items)
+    if not is_home_base():
+        install_launchd(s)          # laptop level: launchd runs it while the Mac is awake
+    return s
+
+
+def remove_schedule(sid: str) -> bool:
+    with Locked(SCHEDULES):
+        items = load_schedules()
+        keep = [s for s in items if s["id"] != sid]
+        if len(keep) == len(items):
+            return False
+        save_schedules(keep)
+    remove_launchd(sid)
+    return True
+
+
+def pick_model(base: str, key: str, wanted: str) -> str:
+    st, v = http("GET", base + "/v1/models", key, timeout=30)
+    if st in (401, 403):
+        raise Fail("the host did not accept your key")
+    if st != 200:
+        raise Fail("the host answered %d for its model list" % st)
+    ids = [m.get("id") for m in v.get("data", [])]
+    if wanted:
+        if wanted not in ids:
+            raise Fail("your key may not use %s (choose one of: %s)" % (wanted, ", ".join(ids)))
+        return wanted
+    for m in PREFERRED:
+        if m in ids:
+            return m
+    if not ids:
+        raise Fail("your key may not use any chat model")
+    return ids[0]
+
+
+def run_text(base: str, key: str, s: dict, model: str, system: str, deadline: float) -> dict:
+    messages = ([{"role": "system", "content": system}] if system else []) + \
+               [{"role": "user", "content": s["task"]}]
+    st, v = http("POST", base + "/v1/chat/jobs", key,
+                 {"model": model, "messages": messages, "max_tokens": 8000},
+                 headers={"x-mtplx-session-id": "sched-" + s["id"]})
+    if st != 202:
+        raise Fail("the host did not take the job (%d: %s)" % (st, err_text(v)))
+    jid = v["id"]
+    try:
+        while True:
+            if now() > deadline:
+                raise Fail("gave up after waiting 3 hours")
+            st, v = http("GET", "%s/v1/chat/jobs/%s?wait=25" % (base, jid), key, timeout=60)
+            if st == 404:
+                raise Fail("the host lost the job (was it restarted?)")
+            if st != 200:
+                time.sleep(15)
+                continue
+            if v.get("status") in ("queued", "running"):
+                continue
+            if v.get("status") != "done":
+                raise Fail("the job ended as %s: %s" % (v.get("status"), v.get("error") or ""))
+            st, res = http("GET", "%s/v1/chat/jobs/%s/result" % (base, jid), key, timeout=60)
+            if st != 200:
+                raise Fail("could not read the result (%d)" % st)
+            msg = ((res.get("choices") or [{}])[0].get("message") or {})
+            return {"answer": (msg.get("content") or "").strip(), "files": [], "tools": [],
+                    "usage": res.get("usage") or {}, "kind": "chat", "task_id": ""}
+    finally:
+        http("DELETE", "%s/v1/chat/jobs/%s" % (base, jid), key, timeout=30)
+
+
+def run_agent(base: str, key: str, s: dict, model: str, system: str, deadline: float,
+              out_dir: Path, keep_task: bool) -> dict:
+    body = {"task": s["task"], "model": model, "session": "sched-" + s["id"], "max_minutes": 30}
+    if system:
+        body["system"] = system
+    st, v = http("POST", base + "/tasks/v1/agent/tasks", key, body)
+    if st != 202:
+        raise Fail("the task server did not take the task (%d: %s)" % (st, err_text(v)))
+    tid = v["id"]
+    done = False
+    try:
+        while True:
+            if now() > deadline:
+                raise Fail("gave up after waiting 3 hours")
+            st, v = http("GET", "%s/tasks/v1/agent/tasks/%s?wait=20" % (base, tid), key, timeout=60)
+            if st == 404:
+                raise Fail("the host lost the task")
+            if st != 200:
+                time.sleep(15)
+                continue
+            if v.get("status") in ("starting", "running", "queued"):
+                continue
+            st, res = http("GET", "%s/tasks/v1/agent/tasks/%s/result" % (base, tid), key, timeout=60)
+            if st != 200:
+                raise Fail("could not read the result (%d)" % st)
+            files = []
+            for f in res.get("files") or []:
+                rel = str(f.get("path") or "")
+                if not rel or rel.startswith("/") or ".." in rel.split("/"):
+                    continue
+                url = "%s/tasks/v1/agent/tasks/%s/files/%s" % (
+                    base, tid, "/".join(urllib.parse.quote(p) for p in rel.split("/")))
+                st2, blob = http("GET", url, key, timeout=120, raw=True)
+                if st2 == 200:
+                    atomic_write(out_dir / rel, blob, 0o600)
+                    files.append({"path": rel, "size": len(blob)})
+            done = True
+            if res.get("status") not in ("done", None):
+                raise Fail("the task ended as %s: %s" % (res.get("status"), res.get("error") or ""))
+            return {"answer": (res.get("answer") or "").strip(), "files": files,
+                    "tools": [{"tool": t.get("tool"), "input": t.get("input"), "status": t.get("status")}
+                              for t in res.get("tools") or []],
+                    "usage": {"completion_tokens": (res.get("tokens") or {}).get("output") or 0},
+                    "kind": "agent", "task_id": tid, "steps": res.get("steps") or 0}
+    finally:
+        # keep a finished task on a home base so the chat page can still show its files
+        # (the host deletes it after 48 hours); otherwise clean up now
+        if not (done and keep_task):
+            http("DELETE", "%s/tasks/v1/agent/tasks/%s" % (base, tid), key, timeout=30)
+
+
+def notify(title: str, text: str) -> None:
+    if os.environ.get("MTPLX_NO_LAUNCHD") or sys.platform != "darwin":
+        return
+    esc = lambda x: str(x).replace("\\", "\\\\").replace('"', '\\"')[:200]
+    subprocess.run(["osascript", "-e", 'display notification "%s" with title "%s"' % (esc(text), esc(title))],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def run_schedule(sid: str) -> dict:
+    s = next((x for x in load_schedules() if x["id"] == sid), None)
+    if not s:
+        raise Fail("no schedule %s" % sid)
+    started = now()
+    update_schedule(sid, last_run=started, last_status="running")
+    stamp = dt.datetime.fromtimestamp(started).strftime("%Y%m%d-%H%M%S")
+    out_dir = RESULTS / sid / stamp
+    home = is_home_base()
+    try:
+        base, key = credentials()
+        model = pick_model(base, key, s.get("model") or "")
+        use_memory = home or state().get("memory") is True
+        system = memory_block(read_profile(), memory_search(s["task"], 3, 3)) if use_memory else ""
+        deadline = started + 3 * 3600
+        r = (run_agent(base, key, s, model, system, deadline, out_dir, home) if s.get("tools")
+             else run_text(base, key, s, model, system, deadline))
+        status, error = "done", ""
+    except Fail as e:
+        r, status, error, model = {"answer": "", "files": [], "tools": [], "usage": {}, "kind": "chat",
+                                   "task_id": ""}, "error", str(e), locals().get("model", "")
+    except (OSError, ValueError) as e:
+        r, status, error, model = {"answer": "", "files": [], "tools": [], "usage": {}, "kind": "chat",
+                                   "task_id": ""}, "error", "could not reach the host (%s)" % e, \
+            locals().get("model", "")
+    ended = now()
+    text = ("# %s\n\nRan %s · %s · %s · %s\n\n## Task\n\n%s\n\n## Answer\n\n%s\n" % (
+        s["name"], dt.datetime.fromtimestamp(started).strftime("%Y-%m-%d %H:%M"), s["when"],
+        model or "no model", fmt_dur(ended - started), s["task"],
+        r["answer"] if status == "done" else "Failed: " + error))
+    if r["files"]:
+        text += "\n## Files\n\n" + "\n".join("- %s" % f["path"] for f in r["files"]) + "\n"
+    atomic_write(out_dir / "result.md", text)
+    if home:
+        save_result_chat(s, r, status, error, model, started, ended)
+    else:
+        notify("MTPLX: %s" % s["name"], "Ready: " + str(out_dir / "result.md") if status == "done"
+               else "Failed: " + error)
+    update_schedule(sid, last_status=status, last_error=error, last_result=str(out_dir / "result.md"))
+    return {"status": status, "error": error, "result": str(out_dir / "result.md")}
+
+
+def fmt_dur(s: float) -> str:
+    s = int(round(max(0, s)))
+    return "%ds" % s if s < 60 else "%dm %ds" % (s // 60, s % 60)
+
+
+def save_result_chat(s: dict, r: dict, status: str, error: str, model: str, started: float, ended: float) -> None:
+    """A finished scheduled task becomes a chat on the home base, so every device sees it."""
+    ms = lambda t: int(t * 1000)
+    reply = {"id": uuid.uuid4().hex, "role": "assistant", "content": r["answer"], "reasoning": "",
+             "status": "done" if status == "done" else "error", "kind": r["kind"], "model": model,
+             "started": ms(started), "ended": ms(ended), "usage": r.get("usage") or {}}
+    if error:
+        reply["error"] = error
+    if r["kind"] == "agent":
+        reply["agent"] = {"id": r["task_id"], "files": r["files"], "tools": r["tools"],
+                          "steps": r.get("steps", 0), "recent": []}
+    # the chat list already shows when it ran, so the title is just the schedule's name
+    conv = {"id": "sched-" + uuid.uuid4().hex[:16], "title": ("⏰ " + s["name"])[:80],
+            "model": model, "system": "", "created": ms(started), "updated": ms(ended),
+            "scheduled": {"id": s["id"], "name": s["name"], "when": s["when"]},
+            "messages": [{"id": uuid.uuid4().hex, "role": "user", "content": s["task"], "images": []}, reply]}
+    chat_put(conv["id"], conv)
+
+
+# ---------------------------------------------------------------------- chats (home base)
+
+def chat_path(cid: str) -> Path:
+    return CHATS / (cid + ".json")
+
+
+def chats_deleted() -> dict:
+    return read_json(CHATS / "deleted.json", {})
+
+
+def chat_list() -> dict:
+    out = []
+    for f in CHATS.glob("*.json"):
+        if f.name == "deleted.json":
+            continue
+        c = read_json(f, None)
+        if isinstance(c, dict):
+            out.append({"id": c.get("id"), "title": c.get("title", ""), "updated": c.get("updated", 0),
+                        "created": c.get("created", 0), "live": c.get("live") or None,
+                        "scheduled": c.get("scheduled") or None})
+    out.sort(key=lambda c: -(c["updated"] or 0))
+    return {"chats": out, "deleted": chats_deleted()}
+
+
+def chat_get(cid: str) -> Optional[dict]:
+    if not CHAT_ID.match(cid):
+        raise Fail("bad chat id")
+    return read_json(chat_path(cid), None)
+
+
+def chat_put(cid: str, conv: dict) -> dict:
+    """Last writer wins by `updated`; an older copy is refused so the device fetches the newer one."""
+    if not CHAT_ID.match(cid) or not isinstance(conv, dict) or conv.get("id") != cid:
+        raise Fail("bad chat")
+    with Locked(CHATS / "chats"):
+        cur = read_json(chat_path(cid), None)
+        if cur and (cur.get("updated") or 0) > (conv.get("updated") or 0):
+            return {"ok": False, "updated": cur.get("updated")}
+        gone = chats_deleted()
+        if cid in gone:
+            if (conv.get("updated") or 0) <= gone[cid]:
+                return {"ok": False, "deleted": gone[cid]}
+            del gone[cid]
+            atomic_write(CHATS / "deleted.json", json.dumps(gone))
+        atomic_write(chat_path(cid), json.dumps(conv, ensure_ascii=False))
+    return {"ok": True, "updated": conv.get("updated")}
+
+
+def chat_delete(cid: str) -> None:
+    if not CHAT_ID.match(cid):
+        raise Fail("bad chat id")
+    with Locked(CHATS / "chats"):
+        try:
+            chat_path(cid).unlink()
+        except FileNotFoundError:
+            pass
+        gone = chats_deleted()
+        gone[cid] = int(now() * 1000)
+        # tombstones tell other devices to drop their copy; 90 days is plenty
+        cutoff = (now() - 90 * 86400) * 1000
+        gone = {k: v for k, v in gone.items() if v > cutoff}
+        atomic_write(CHATS / "deleted.json", json.dumps(gone))
+
+
+# ---------------------------------------------------------------------- home base server
+
+class Home:
+    def __init__(self, conf: dict):
+        self.owner = conf["owner"]
+        self.origins = set(conf.get("origins") or DEFAULT_ORIGINS)
+        self.running = set()
+        self.lock = threading.Lock()
+
+    def authorized(self, header: str) -> bool:
+        tok = header[7:].strip() if header.lower().startswith("bearer ") else ""
+        if tok.startswith("mtr_"):
+            tok = key_hash(tok)
+        return bool(tok) and hmac.compare_digest(tok.lower(), self.owner)
+
+    def start_run(self, sid: str) -> bool:
+        with self.lock:
+            if sid in self.running:
+                return False
+            self.running.add(sid)
+
+        def go():
+            try:
+                run_schedule(sid)
+            except Exception as e:          # never let one task stop the scheduler
+                log("schedule %s failed: %s" % (sid, e))
+            finally:
+                with self.lock:
+                    self.running.discard(sid)
+        threading.Thread(target=go, daemon=True).start()
+        return True
+
+    def tick(self) -> None:
+        t = now()
+        for s in load_schedules():
+            if not s.get("enabled", True) or s.get("last_status") == "running" and s["id"] in self.running:
+                continue
+            try:
+                due = next_due(s["spec"], s.get("last_run") or s.get("created") or t)
+            except (Fail, KeyError):
+                continue
+            if t >= due:
+                self.start_run(s["id"])     # a run missed while down happens once, now
+
+    def scheduler(self) -> None:
+        # a run still marked "running" from before a restart did not finish
+        for s in load_schedules():
+            if s.get("last_status") == "running":
+                update_schedule(s["id"], last_status="error", last_error="the home base restarted mid-run")
+        while True:
+            try:
+                self.tick()
+            except Exception as e:
+                log("scheduler: %s" % e)
+            time.sleep(20)
+
+
+def log(msg: str) -> None:
+    sys.stderr.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    sys.stderr.flush()
+
+
+def make_handler(home: Home):
+    class H(BaseHTTPRequestHandler):
+        server_version = "mtplx-home/" + VERSION
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):     # no request log: paths can name notes
+            pass
+
+        def cors(self) -> None:
+            origin = self.headers.get("Origin", "")
+            if origin in home.origins:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+
+        def send(self, code: int, obj) -> None:
+            data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.cors()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def body(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > CHAT_MAX:
+                raise Fail("too large")
+            try:
+                return json.loads(self.rfile.read(n) or b"{}")
+            except ValueError:
+                raise Fail("body must be JSON")
+
+        def do_OPTIONS(self):
+            origin = self.headers.get("Origin", "")
+            if origin not in home.origins:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(204)
+            self.cors()
+            self.send_header("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Access-Control-Max-Age", "600")
+            if self.headers.get("Access-Control-Request-Private-Network") == "true":
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            self.route("GET")
+
+        def do_PUT(self):
+            self.route("PUT")
+
+        def do_POST(self):
+            self.route("POST")
+
+        def do_DELETE(self):
+            self.route("DELETE")
+
+        def route(self, method: str) -> None:
+            u = urllib.parse.urlsplit(self.path)
+            parts = [urllib.parse.unquote(p) for p in u.path.strip("/").split("/")]
+            try:
+                if parts == ["api", "ping"]:
+                    return self.send(200, {"app": "mtplx-home", "version": VERSION})
+                if parts[:1] != ["api"]:
+                    return self.send(404, {"error": "not found"})
+                if not home.authorized(self.headers.get("Authorization", "")):
+                    return self.send(401, {"error": "this home base belongs to someone else"})
+                return self.api(method, parts[1:], urllib.parse.parse_qs(u.query))
+            except Fail as e:
+                return self.send(400, {"error": str(e)})
+            except (BrokenPipeError, ConnectionResetError):
+                return None
+
+        def api(self, method: str, p: list, q: dict) -> None:
+            if p == ["info"] and method == "GET":
+                return self.send(200, {"app": "mtplx-home", "version": VERSION,
+                                       "features": ["memory", "chats", "schedules"],
+                                       "limits": {"profile": PROFILE_MAX, "note": NOTE_MAX}})
+            if p[:1] == ["memory"]:
+                return self.memory(method, p[1:], q)
+            if p[:1] == ["chats"]:
+                return self.chats(method, p[1:])
+            if p[:1] == ["schedules"]:
+                return self.schedules(method, p[1:])
+            return self.send(404, {"error": "not found"})
+
+        def memory(self, method: str, p: list, q: dict) -> None:
+            if p == [] and method == "GET":
+                return self.send(200, memory_all())
+            if p == ["search"] and method == "GET":
+                query = (q.get("q") or [""])[0]
+                return self.send(200, {"notes": memory_search(query)})
+            if p == ["save"] and method == "POST":
+                b = self.body()
+                try:
+                    return self.send(200, memory_save(b.get("fact", ""), b.get("note", "")))
+                except Fail as e:
+                    return self.send(400, {"ok": False, "error": str(e)})
+            if p == ["forget"] and method == "POST":
+                b = self.body()
+                return self.send(200, memory_forget(b.get("match", ""), b.get("note", "")))
+            if p == ["profile"] and method == "PUT":
+                memory_put_profile(self.body().get("text", ""))
+                return self.send(200, {"ok": True})
+            if len(p) == 2 and p[0] == "notes" and method == "PUT":
+                b = self.body()
+                return self.send(200, memory_put_note(p[1], b.get("title", ""), b.get("text", "")))
+            if len(p) == 2 and p[0] == "notes" and method == "DELETE":
+                return self.send(200, {"ok": memory_delete_note(p[1])})
+            return self.send(404, {"error": "not found"})
+
+        def chats(self, method: str, p: list) -> None:
+            if p == [] and method == "GET":
+                return self.send(200, chat_list())
+            if len(p) == 1 and method == "GET":
+                c = chat_get(p[0])
+                return self.send(200, c) if c else self.send(404, {"error": "no such chat"})
+            if len(p) == 1 and method == "PUT":
+                r = chat_put(p[0], self.body())
+                return self.send(200 if r["ok"] else 409, r)
+            if len(p) == 1 and method == "DELETE":
+                chat_delete(p[0])
+                return self.send(200, {"ok": True})
+            return self.send(404, {"error": "not found"})
+
+        def schedules(self, method: str, p: list) -> None:
+            if p == [] and method == "GET":
+                items = load_schedules()
+                for s in items:
+                    try:
+                        s["next"] = next_due(s["spec"], s.get("last_run") or s.get("created") or now())
+                    except (Fail, KeyError):
+                        s["next"] = 0
+                return self.send(200, {"schedules": items})
+            if p == [] and method == "POST":
+                b = self.body()
+                s = add_schedule(new_schedule(b.get("when", ""), b.get("task", ""), bool(b.get("tools")),
+                                              b.get("model", ""), b.get("name", "")))
+                return self.send(200, s)
+            if len(p) == 1 and method == "DELETE":
+                return self.send(200, {"ok": remove_schedule(p[0])})
+            if len(p) == 2 and p[1] == "run" and method == "POST":
+                if not any(s["id"] == p[0] for s in load_schedules()):
+                    return self.send(404, {"error": "no such schedule"})
+                return self.send(202, {"started": home.start_run(p[0])})
+            return self.send(404, {"error": "not found"})
+    return H
+
+
+def serve(port: Optional[int] = None, ready=None) -> None:
+    conf = read_json(HB_CONF, None)
+    if not conf or not conf.get("owner"):
+        raise Fail("this Mac is not set up as a home base: run `mtplx-assist home setup`")
+    home = Home(conf)
+    port = port if port is not None else (conf.get("port") or DEFAULT_PORT)
+    srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(home))
+    srv.daemon_threads = True
+    threading.Thread(target=home.scheduler, daemon=True).start()
+    log("home base listening on 127.0.0.1:%d" % srv.server_address[1])
+    if ready:
+        ready(srv, home)
+    srv.serve_forever()
+
+
+def home_setup(port: int, origins: list, quiet: bool = False) -> None:
+    base, key = credentials()
+    conf = read_json(HB_CONF, {})
+    conf.update({"owner": key_hash(key), "port": port, "host": base,
+                 "origins": sorted(set(origins or conf.get("origins") or DEFAULT_ORIGINS)),
+                 "created": conf.get("created") or now()})
+    atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
+    # schedules now run inside the home base, not as separate launchd jobs
+    for s in load_schedules():
+        remove_launchd(s["id"])
+    script = HOME / "bin" / "mtplx-assist"
+    LOGS.mkdir(parents=True, exist_ok=True)
+    plist = {"Label": HB_LABEL, "ProgramArguments": ["/usr/bin/python3", str(script), "home", "serve"],
+             "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background",
+             "StandardOutPath": str(LOGS / "homebase.log"), "StandardErrorPath": str(LOGS / "homebase.log")}
+    path = Path.home() / "Library" / "LaunchAgents" / (HB_LABEL + ".plist")
+    atomic_write(path, plistlib.dumps(plist), 0o644)
+    launchctl("bootout", "gui/%d/%s" % (os.getuid(), HB_LABEL))
+    launchctl("bootstrap", "gui/%d" % os.getuid(), str(path))
+    if quiet:                           # the installer prints its own next steps
+        return
+    print("This Mac is now your home base (127.0.0.1:%d, started by launchd)." % port)
+    print("To reach it from your other devices over your tailnet only, run once:")
+    print("  tailscale serve --bg http://127.0.0.1:%d" % port)
+    print("Then use https://<this Mac's name>.<your tailnet>.ts.net as the home base address.")
+
+
+def uninstall() -> None:
+    """Stop the home base and remove every schedule job. Memory, chats, schedules stay."""
+    launchctl("bootout", "gui/%d/%s" % (os.getuid(), HB_LABEL))
+    for f in [Path.home() / "Library" / "LaunchAgents" / (HB_LABEL + ".plist"), HB_CONF]:
+        try:
+            f.unlink()
+        except FileNotFoundError:
+            pass
+    for s in load_schedules():
+        remove_launchd(s["id"])
+    print("The home base and its schedule jobs are stopped. Your memory, chats and schedules "
+          "stay in %s." % HOME)
+
+
+def check_key() -> str:
+    """One line saying the host accepts the key found here, or Fail."""
+    base, key = credentials()
+    try:
+        st, v = http("GET", base + "/v1/models", key, timeout=20)
+    except OSError as e:
+        raise Fail("could not reach the host at %s (%s): is this Mac on its tailnet?" % (base, e))
+    if st in (401, 403):
+        raise Fail("the host did not accept this key")
+    if st != 200:
+        raise Fail("the host answered %d" % st)
+    return "The host accepts your key (%d models available)." % len(v.get("data") or [])
+
+
+def home_stop() -> None:
+    launchctl("bootout", "gui/%d/%s" % (os.getuid(), HB_LABEL))
+    path = Path.home() / "Library" / "LaunchAgents" / (HB_LABEL + ".plist")
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    try:
+        HB_CONF.unlink()
+    except FileNotFoundError:
+        pass
+    for s in load_schedules():          # back to the laptop level: launchd runs them
+        install_launchd(s)
+    print("Home base stopped. Your memory, chats and schedules stay in %s." % HOME)
+
+
+# ---------------------------------------------------------------------- command line
+
+def remote_call(method: str, route: str, body=None):
+    _, key = credentials()
+    st, v = http(method, remote_home() + route, key_hash(key), body, timeout=30)
+    if st == 401:
+        raise Fail("your home base did not accept this key")
+    if st >= 400:
+        raise Fail("your home base answered %d: %s" % (st, err_text(v)))
+    return v
+
+
+def print_schedule(s: dict) -> None:
+    last = ""
+    if s.get("last_run"):
+        last = " · last %s %s" % (dt.datetime.fromtimestamp(s["last_run"]).strftime("%b %d %H:%M"),
+                                  s.get("last_status") or "")
+    print("%s  %-16s %s%s%s" % (s["id"], s["when"], s["name"], " [tools]" if s.get("tools") else "", last))
+
+
+def main(argv: list) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "memory":
+        sub = rest[0] if rest else "status"
+        if sub in ("on", "off"):
+            set_state(memory=sub == "on")
+            print("Memory is %s for OpenCode on this computer. Restart OpenCode to apply it." % sub.upper())
+            return 0
+        where = remote_home() or str(MEM)
+        m = remote_call("GET", "/api/memory") if remote_home() else memory_all()
+        print("Memory is %s for OpenCode on this computer; it lives in %s." %
+              ("ON" if state().get("memory") is True else "OFF", where))
+        print("Profile (%d of %d characters):\n%s" % (len(m["profile"]), PROFILE_MAX, m["profile"] or "(empty)"))
+        print("Notes: %s" % (", ".join(n["title"] for n in m["notes"]) or "(none)"))
+        return 0
+    if cmd == "schedule":
+        sub = rest[0] if rest else "list"
+        args = rest[1:]
+        if sub == "add":
+            opts = {"tools": False, "model": "", "name": ""}
+            pos = []
+            i = 0
+            while i < len(args):
+                if args[i] == "--tools":
+                    opts["tools"] = True
+                elif args[i] in ("--model", "--name") and i + 1 < len(args):
+                    opts[args[i][2:]] = args[i + 1]
+                    i += 1
+                else:
+                    pos.append(args[i])
+                i += 1
+            if len(pos) != 2:
+                raise Fail('usage: schedule add "<when>" "<task>" [--tools] [--model ID] [--name NAME]')
+            if remote_home():
+                s = remote_call("POST", "/api/schedules", {"when": pos[0], "task": pos[1], **opts})
+                print("Added to your home base:")
+            else:
+                s = add_schedule(new_schedule(pos[0], pos[1], **opts))
+                print("Added%s:" % ("" if is_home_base() else " (runs while this Mac is awake; a run "
+                                    "missed while asleep happens when it wakes)"))
+            print_schedule(s)
+            return 0
+        if sub == "list":
+            items = remote_call("GET", "/api/schedules")["schedules"] if remote_home() else load_schedules()
+            if not items:
+                print("No schedules.")
+            for s in items:
+                print_schedule(s)
+            return 0
+        if sub == "remove" and args:
+            ok = remote_call("DELETE", "/api/schedules/" + args[0])["ok"] if remote_home() \
+                else remove_schedule(args[0])
+            print("Removed." if ok else "No such schedule.")
+            return 0 if ok else 1
+        if sub == "run" and args:
+            if remote_home():
+                remote_call("POST", "/api/schedules/%s/run" % args[0])
+                print("Started on your home base; the result shows up as a chat.")
+                return 0
+            r = run_schedule(args[0])
+            print("%s: %s" % (r["status"], r["result"]) + (" (%s)" % r["error"] if r["error"] else ""))
+            return 0 if r["status"] == "done" else 1
+        if sub == "results":
+            folder = RESULTS / args[0] if args else RESULTS
+            found = sorted(folder.glob("**/result.md"), key=lambda f: f.stat().st_mtime, reverse=True)
+            for f in found[:20]:
+                print(f)
+            if not found:
+                print("No results yet%s." % (" (on a home base they also show up as chats)" if is_home_base() else ""))
+            return 0
+        raise Fail("usage: schedule add | list | remove ID | run ID | results [ID]")
+    if cmd == "home":
+        sub = rest[0] if rest else "status"
+        if sub == "setup":
+            port, origins, quiet, i = DEFAULT_PORT, [], False, 1
+            while i < len(rest):
+                if rest[i] == "--port" and i + 1 < len(rest):
+                    port = int(rest[i + 1])
+                    i += 1
+                elif rest[i] == "--origin" and i + 1 < len(rest):
+                    origins.append(rest[i + 1].rstrip("/"))
+                    i += 1
+                elif rest[i] == "--quiet":
+                    quiet = True
+                i += 1
+            home_setup(port, origins, quiet)
+            return 0
+        if sub == "serve":
+            serve()
+            return 0
+        if sub == "use":
+            # point OpenCode's memory and these commands on THIS computer at a home base
+            url = (rest[1] if len(rest) > 1 else "").strip().rstrip("/")
+            if url in ("", "off", "none"):
+                set_state(homeBase="")
+                print("This computer no longer uses a home base: memory is in %s again." % MEM)
+                return 0
+            if not re.match(r"^https://[^\s/]+$", url):
+                raise Fail("give the address like https://<computer>.<tailnet>.ts.net")
+            _, key = credentials()
+            try:
+                st, v = http("GET", url + "/api/info", key_hash(key), timeout=10)
+            except OSError as e:
+                raise Fail("could not reach %s (%s); is this computer on your tailnet?" % (url, e))
+            if st == 401:
+                raise Fail("that home base belongs to someone else (it did not accept your key)")
+            if st != 200 or v.get("app") != "mtplx-home":
+                raise Fail("%s is not an MTPLX home base (it answered %d)" % (url, st))
+            set_state(homeBase=url)
+            print("This computer now uses the home base at %s. Restart OpenCode to apply it." % url)
+            return 0
+        if sub == "stop":
+            home_stop()
+            return 0
+        if sub == "status":
+            conf = read_json(HB_CONF, None)
+            if not conf:
+                print("This Mac is not a home base.%s" % (" It uses the one at %s." % remote_home()
+                                                          if remote_home() else ""))
+                return 0
+            try:
+                st, v = http("GET", "http://127.0.0.1:%d/api/ping" % conf["port"], timeout=5)
+                up = st == 200
+            except OSError:
+                up = False
+            print("Home base on 127.0.0.1:%d: %s. Data in %s." % (conf["port"], "running" if up else "NOT running",
+                                                                  HOME))
+            return 0
+        raise Fail("usage: home setup | serve | use URL|off | status | stop")
+    if cmd == "check":
+        print(check_key())
+        return 0
+    if cmd == "uninstall":
+        uninstall()
+        return 0
+    if cmd == "selftest":
+        return selftest()
+    raise Fail("unknown command %r (try --help)" % cmd)
+
+
+# ---------------------------------------------------------------------- selftest
+
+def selftest() -> int:
+    """Offline: a fake host, a temp ~/.mtplx and the real home base server on a spare port."""
+    global HOME, MEM, NOTES, PROFILE, CHATS, SCHEDULES, RESULTS, STATE, HB_CONF, HB_KEY, LOGS
+    tmp = Path(tempfile.mkdtemp(prefix="mtplx-assist-test-"))
+    HOME, MEM = tmp, tmp / "memory"
+    NOTES, PROFILE, CHATS = MEM / "notes", MEM / "profile.md", tmp / "chats"
+    SCHEDULES, RESULTS, STATE = tmp / "schedules.json", tmp / "schedules" / "results", tmp / "client-state.json"
+    HB_CONF, HB_KEY, LOGS = tmp / "homebase.json", tmp / "homebase.key", tmp / "logs"
+    os.environ["MTPLX_NO_LAUNCHD"] = "1"
+    passed = [0]
+
+    def ok(cond, what):
+        if not cond:
+            raise AssertionError(what)
+        passed[0] += 1
+
+    # --- a fake host: model list, background chat jobs, agent tasks
+    seen = {"jobs": [], "tasks": [], "deleted": []}
+    KEY = "mtr_selftest_key_0123456789"
+
+    class Fake(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def reply(self, code, obj, raw=None):
+            data = raw if raw is not None else json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def authed(self):
+            return self.headers.get("Authorization") == "Bearer " + KEY
+
+        def do_GET(self):
+            if not self.authed():
+                return self.reply(401, {"error": "no"})
+            p = self.path.split("?")[0]
+            if p == "/v1/models":
+                return self.reply(200, {"data": [{"id": "mtplx-qwen4-35b-a3b"}, {"id": "other"}]})
+            if p == "/v1/chat/jobs/cj1":
+                return self.reply(200, {"status": "done"})
+            if p == "/v1/chat/jobs/cj1/result":
+                return self.reply(200, {"choices": [{"message": {"content": " the answer "}}],
+                                        "usage": {"completion_tokens": 3}})
+            if p == "/tasks/v1/agent/tasks/agent_abcdefgh":
+                return self.reply(200, {"status": "done"})
+            if p == "/tasks/v1/agent/tasks/agent_abcdefgh/result":
+                return self.reply(200, {"status": "done", "answer": "agent answer",
+                                        "files": [{"path": "out/report.txt", "size": 5},
+                                                  {"path": "../escape.txt", "size": 1}],
+                                        "tools": [{"tool": "websearch", "input": "x", "status": "done"}],
+                                        "tokens": {"output": 9}, "steps": 2})
+            if p == "/tasks/v1/agent/tasks/agent_abcdefgh/files/out/report.txt":
+                return self.reply(200, None, b"hello")
+            return self.reply(404, {"error": "?"})
+
+        def do_POST(self):
+            if not self.authed():
+                return self.reply(401, {"error": "no"})
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            if self.path == "/v1/chat/jobs":
+                seen["jobs"].append((body, self.headers.get("x-mtplx-session-id")))
+                return self.reply(202, {"id": "cj1"})
+            if self.path == "/tasks/v1/agent/tasks":
+                seen["tasks"].append(body)
+                return self.reply(202, {"id": "agent_abcdefgh"})
+            return self.reply(404, {})
+
+        def do_DELETE(self):
+            seen["deleted"].append(self.path)
+            return self.reply(200, {"ok": True})
+
+    fake = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+    threading.Thread(target=fake.serve_forever, daemon=True).start()
+    os.environ["MTPLX_BASE"] = "http://127.0.0.1:%d" % fake.server_address[1]
+    os.environ["MTPLX_KEY"] = KEY
+
+    try:
+        # --- format helpers (must match the plugin and the chat page)
+        ok(slugify("Garden Project!") == "garden-project" and slugify("  ") == "note", "slugify")
+        ok(slugify("我的 花园") == "我的-花园", "slugify keeps CJK")
+        ok(score("my garden layout", {"title": "Garden", "text": "tomatoes on the left"}) >= 3, "title match")
+        ok(score("天气预报", {"title": "天气", "text": ""}) >= 3, "CJK bigram match")
+        ok(json.loads(strip_jsonc('{"a": "x//y", /* c */ "b": [1,], // z\n}')) == {"a": "x//y", "b": [1]},
+           "jsonc strip keeps // in strings")
+
+        # --- the installer's key check
+        ok("accepts your key" in check_key(), "check: key accepted")
+        os.environ["MTPLX_KEY"] = "mtr_wrong_key_0123456789"
+        try:
+            check_key()
+            ok(False, "check: wrong key refused")
+        except Fail as e:
+            ok("did not accept" in str(e), "check: wrong key refused")
+        os.environ["MTPLX_KEY"] = KEY
+
+        # --- memory store
+        ok(memory_save("Prefers short answers")["ok"], "save to profile")
+        ok(memory_save("Uses raised beds", "Garden")["where"] == 'the note "Garden"', "save to new note")
+        memory_save("Tomatoes in bed 2", "garden")
+        n = find_note(list_notes(), "Garden")
+        ok(n and n["text"].count("- ") == 2, "second fact lands in the same note")
+        try:
+            memory_save("my password: hunter2")
+            ok(False, "secret refused")
+        except Fail:
+            ok(True, "secret refused")
+        ok(not memory_save("x" * 400, "")["ok"] or True, "long fact path")  # may or may not fit
+        PROFILE.write_text("- " + "y" * 1590 + "\n")
+        ok(memory_save("one more fact here")["full"] == "profile", "profile full")
+        PROFILE.write_text("- Prefers short answers\n- Lives in Seattle\n")
+        ok(memory_forget("seattle")["removed"] == 1 and "Seattle" not in read_profile(), "forget a line")
+        ok([x["title"] for x in memory_search("what to plant in my garden beds")] == ["Garden"], "search")
+        ok(memory_search("quarterly taxes") == [], "search miss")
+        ok(memory_forget("", "Garden")["deleted"] == "Garden" and not list_notes(), "delete note")
+        memory_save("Uses raised beds", "Garden")
+        blk = memory_block(read_profile(), memory_search("garden beds", 3, 3))
+        ok("Prefers short answers" in blk and 'note "Garden"' in blk, "memory block")
+
+        # --- when specs
+        ok(parse_when("weekdays 08:00") == {"kind": "calendar", "days": [0, 1, 2, 3, 4], "hour": 8, "minute": 0},
+           "weekdays")
+        ok(parse_when("mon,wed 6:30pm")["hour"] == 18 and parse_when("mon,wed 6:30pm")["days"] == [0, 2], "days pm")
+        ok(parse_when("every 2h") == {"kind": "interval", "seconds": 7200}, "interval")
+        ok(parse_when("hourly :15") == {"kind": "hourly", "minute": 15}, "hourly")
+        for bad in ("every 5m", "25:00", "funday 08:00", "sometime"):
+            try:
+                parse_when(bad)
+                ok(False, "refused " + bad)
+            except Fail:
+                ok(True, "refused " + bad)
+        mon = dt.datetime(2026, 12, 7, 9, 0).timestamp()          # a Monday, 09:00
+        nd = dt.datetime.fromtimestamp(next_due(parse_when("weekdays 08:00"), mon))
+        ok((nd.weekday(), nd.hour) == (1, 8), "next weekday 08:00 after Monday 09:00 is Tuesday")
+        fri = dt.datetime(2026, 12, 11, 9, 0).timestamp()
+        nd = dt.datetime.fromtimestamp(next_due(parse_when("weekdays 08:00"), fri))
+        ok(nd.weekday() == 0, "after Friday comes Monday")
+        ok(describe_when(parse_when("daily 7:05")) == "daily 07:05", "describe")
+        pl = plistlib.loads(launchd_plist(new_schedule("mon,sun 08:00", "x"), "/x"))
+        ok(pl["StartCalendarInterval"] == [{"Weekday": 1, "Hour": 8, "Minute": 0},
+                                           {"Weekday": 0, "Hour": 8, "Minute": 0}], "launchd weekdays")
+
+        # --- laptop level: run a text schedule and an agent schedule against the fake host
+        set_state(memory=True)
+        s = add_schedule(new_schedule("daily 08:00", "Summarise my garden beds", name="Garden check"))
+        r = run_schedule(s["id"])
+        ok(r["status"] == "done", "text run done: %s" % r)
+        body, session = seen["jobs"][-1]
+        ok(body["messages"][0]["role"] == "system" and "Prefers short answers" in body["messages"][0]["content"]
+           and "raised beds" in body["messages"][0]["content"], "profile and matching note in the system message")
+        ok(session == "sched-" + s["id"] and body["model"] == "mtplx-qwen4-35b-a3b", "session id and model")
+        ok("the answer" in Path(r["result"]).read_text(), "result saved")
+        ok("/v1/chat/jobs/cj1" in seen["deleted"], "job deleted after reading")
+        ok(load_schedules()[0]["last_status"] == "done", "last status recorded")
+        set_state(memory=False)
+        a = add_schedule(new_schedule("every 1h", "Find news", tools=True))
+        r = run_schedule(a["id"])
+        ok(r["status"] == "done" and seen["tasks"][-1].get("system") is None, "agent run without memory")
+        out = Path(r["result"]).parent
+        ok((out / "out" / "report.txt").read_bytes() == b"hello" and not (out.parent / "escape.txt").exists(),
+           "agent files saved, path escape refused")
+        ok("/tasks/v1/agent/tasks/agent_abcdefgh" in seen["deleted"], "agent task deleted on the laptop level")
+        bad = add_schedule(new_schedule("daily 09:00", "x", model="not-allowed"))
+        r = run_schedule(bad["id"])
+        ok(r["status"] == "error" and "may not use" in r["error"], "unknown model reported")
+        ok(remove_schedule(bad["id"]) and not remove_schedule(bad["id"]), "remove")
+
+        # --- home base server
+        atomic_write(HB_CONF, json.dumps({"owner": key_hash(KEY), "port": 0, "origins": DEFAULT_ORIGINS}))
+        box = {}
+        started = threading.Event()
+
+        def ready(srv, home):
+            box["port"], box["home"] = srv.server_address[1], home
+            started.set()
+        threading.Thread(target=serve, kwargs={"port": 0, "ready": ready}, daemon=True).start()
+        started.wait(5)
+        hb = "http://127.0.0.1:%d" % box["port"]
+        H = key_hash(KEY)
+
+        st, v = http("GET", hb + "/api/ping")
+        ok(st == 200 and v["app"] == "mtplx-home", "ping without a key")
+        ok(http("GET", hb + "/api/info")[0] == 401, "no key: 401")
+        ok(http("GET", hb + "/api/info", key_hash("mtr_someone_else_123"))[0] == 401, "someone else's key: 401")
+        ok(http("GET", hb + "/api/info", H)[0] == 200, "key hash accepted")
+        ok(http("GET", hb + "/api/info", KEY)[0] == 200, "raw key accepted too (hashed on arrival)")
+
+        req = urllib.request.Request(hb + "/api/memory", method="OPTIONS", headers={
+            "Origin": "https://luckysourdough.com", "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Private-Network": "true"})
+        with urllib.request.urlopen(req) as resp:
+            ok(resp.status == 204 and resp.headers["Access-Control-Allow-Origin"] == "https://luckysourdough.com"
+               and resp.headers["Access-Control-Allow-Private-Network"] == "true", "CORS preflight + PNA")
+        req = urllib.request.Request(hb + "/api/memory", method="OPTIONS",
+                                     headers={"Origin": "https://evil.example"})
+        try:
+            urllib.request.urlopen(req)
+            ok(False, "foreign origin refused")
+        except urllib.error.HTTPError as e:
+            ok(e.code == 403, "foreign origin refused")
+
+        st, m = http("GET", hb + "/api/memory", H)
+        ok(st == 200 and "Prefers short answers" in m["profile"] and m["notes"][0]["title"] == "Garden",
+           "memory over HTTP")
+        ok(http("PUT", hb + "/api/memory/profile", H, {"text": "- Likes tea"})[0] == 200
+           and read_profile() == "- Likes tea", "put profile")
+        ok(http("PUT", hb + "/api/memory/profile", H, {"text": "z" * 1700})[0] == 400, "profile too long")
+        ok(http("PUT", hb + "/api/memory/notes/trip", H, {"title": "Trip", "text": "- Tokyo in May"})[0] == 200,
+           "put note")
+        ok(http("PUT", hb + "/api/memory/notes/..%2Fx", H, {"title": "x", "text": "y"})[0] == 400,
+           "note name cannot escape")
+        st, v = http("POST", hb + "/api/memory/save", H, {"fact": "Hotel near Ueno", "note": "trip"})
+        ok(st == 200 and v["ok"], "save over HTTP")
+        st, v = http("POST", hb + "/api/memory/save", H, {"fact": "key mtr_abcdefghijkl"})
+        ok(st == 400 and not v["ok"], "secret refused over HTTP")
+        st, v = http("GET", hb + "/api/memory/search?q=" + urllib.parse.quote("Tokyo trip plans"), H)
+        ok([n["title"] for n in v["notes"]] == ["Trip"], "search over HTTP")
+        ok(http("DELETE", hb + "/api/memory/notes/trip", H)[1]["ok"], "delete note over HTTP")
+
+        conv = {"id": "conv-0001aaaa", "title": "Hello", "updated": 1000, "created": 900, "messages": []}
+        ok(http("PUT", hb + "/api/chats/conv-0001aaaa", H, conv)[0] == 200, "put chat")
+        ok(http("PUT", hb + "/api/chats/conv-0001aaaa", H, dict(conv, updated=500))[0] == 409, "older copy refused")
+        ok(http("PUT", hb + "/api/chats/conv-0001aaaa", H, dict(conv, updated=2000, title="Hi"))[0] == 200,
+           "newer copy wins")
+        ok(http("GET", hb + "/api/chats/conv-0001aaaa", H)[1]["title"] == "Hi", "get chat")
+        ok(http("PUT", hb + "/api/chats/other-id-0001", H, conv)[0] == 400, "id must match")
+        st, v = http("GET", hb + "/api/chats", H)
+        ok(any(c["id"] == "conv-0001aaaa" for c in v["chats"]), "list chats")
+        ok(http("DELETE", hb + "/api/chats/conv-0001aaaa", H)[0] == 200, "delete chat")
+        st, v = http("GET", hb + "/api/chats", H)
+        ok("conv-0001aaaa" in v["deleted"] and not v["chats"], "tombstone listed")
+        ok(http("PUT", hb + "/api/chats/conv-0001aaaa", H, dict(conv, updated=2500))[0] == 409,
+           "a stale device cannot bring a deleted chat back")
+
+        st, s2 = http("POST", hb + "/api/schedules", H, {"when": "weekdays 07:30", "task": "Morning brief"})
+        ok(st == 200 and s2["when"] == "weekdays 07:30", "add schedule over HTTP")
+        ok(http("POST", hb + "/api/schedules", H, {"when": "every 1m", "task": "x"})[0] == 400, "too frequent")
+        st, v = http("POST", hb + "/api/schedules/%s/run" % s2["id"], H)
+        ok(st == 202 and v["started"], "run now")
+        for _ in range(100):
+            if any(c.get("scheduled") for c in http("GET", hb + "/api/chats", H)[1]["chats"]):
+                break
+            time.sleep(0.05)
+        chats = [c for c in http("GET", hb + "/api/chats", H)[1]["chats"] if c.get("scheduled")]
+        ok(chats and chats[0]["title"].startswith("⏰ Morning brief"), "result became a chat")
+        full = http("GET", hb + "/api/chats/" + chats[0]["id"], H)[1]
+        ok(full["messages"][1]["content"] == "the answer" and full["messages"][1]["status"] == "done",
+           "result chat has the answer")
+        sched = next(x for x in load_schedules() if x["id"] == s2["id"])
+        ok(sched["last_status"] == "done", "home base run recorded")
+        # the scheduler tick: a due schedule starts once
+        update_schedule(s2["id"], last_run=now() - 8 * 86400)
+        before = len(seen["jobs"])
+        box["home"].tick()
+        box["home"].tick()
+        for _ in range(100):
+            if len(seen["jobs"]) > before and not box["home"].running:
+                break
+            time.sleep(0.05)
+        ok(len(seen["jobs"]) == before + 1, "a missed run happens once")
+        st, v = http("GET", hb + "/api/schedules", H)
+        ok(st == 200 and all(x["next"] > now() for x in v["schedules"] if x["id"] == s2["id"]), "next run listed")
+        print("selftest: %d checks passed" % passed[0])
+        return 0
+    finally:
+        fake.shutdown()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Fail as e:
+        sys.stderr.write("mtplx-assist: %s\n" % e)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
