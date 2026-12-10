@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """mtplx-assist: schedules and the optional home base for MTPLX.
 
-It is installed by mtplx-homebase-install.sh, a separate setup from the client installer:
-people who only use the host never get it. (The client installer adds just the OpenCode
+It is installed by mtplx-homebase-install.sh (a Mac) or mtplx-homebase-install.ps1 (a Windows
+PC), a separate setup from the client installer: people who only use the host never get it. (The client installer adds just the OpenCode
 memory plugin, which stays off until /memory on.)
 
 Everything here runs on YOUR machines. The shared host only runs models and stores none
@@ -11,8 +11,8 @@ of it: a note reaches the host only inside a chat request, like anything you typ
 Levels (the same files at every level, so moving up keeps everything):
   none        nothing here is used (the default)
   laptop      `mtplx-homebase-install.sh --laptop`: schedules run by launchd while this
-              Mac is awake (a run missed while asleep happens when it wakes)
-  home base   `mtplx-homebase-install.sh` on an always-on Mac of yours: it runs
+              Mac is awake (a run missed while asleep happens when it wakes). Mac only.
+  home base   the home base installer on an always-on Mac or Windows PC of yours: it runs
               `mtplx-assist home serve`, keeps your memory, chat history and schedules,
               and runs schedules at any hour. Your devices reach it over your own
               tailnet. Live chats never pass through it: they go straight to the shared
@@ -22,8 +22,9 @@ Commands
   memory [on|off|status]           memory for OpenCode on this computer
   schedule add "<when>" "<task>" [--tools] [--model ID] [--name NAME]
   schedule list | remove ID | run ID | results [ID]
-  home setup [--port N] [--origin URL ...]   make this Mac your home base (a launchd job)
-  home serve                                 the home base server (launchd runs this)
+  home setup [--port N] [--origin URL ...]   make this computer your home base (a launchd job
+                                             on a Mac, a Task Scheduler task on Windows)
+  home serve                                 the home base server (launchd or Task Scheduler runs it)
   home use https://<mac>.<tailnet>.ts.net    send this Mac's schedules to that home base
   home use off                               back to running them on this Mac
   home status | home stop
@@ -43,14 +44,13 @@ so it never makes a live chat wait.
 Your key comes from the OpenCode config the MTPLX client installer wrote, or from
 ~/.mtplx/homebase.key (mode 600; the home base installer asks for it). The home base itself
 is opened with a SHA-256 hash of your key, so the key is never sent anywhere but the
-shared host. Runs on the system Python 3.9 with the standard library, except notifications
+shared host. Runs on Python 3.9 or later (a Mac's system Python) with the standard library, except notifications
 to your phone or computer when a schedule finishes (Web Push): they need Python's
 `cryptography` package, which the home base installer puts in ~/.mtplx/pylib.
 """
 import base64
 import calendar
 import datetime as dt
-import fcntl
 import hashlib
 import hmac
 import json
@@ -58,6 +58,8 @@ import os
 import plistlib
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -71,6 +73,13 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
+
+WINDOWS = os.name == "nt"
+MAC = sys.platform == "darwin"
+if WINDOWS:
+    import msvcrt
+else:
+    import fcntl
 
 VERSION = "2026-12-10"
 HOME = Path(os.environ.get("MTPLX_HOME") or (Path.home() / ".mtplx"))
@@ -101,6 +110,8 @@ CHAT_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 SLUG_OK = re.compile(r"^[^/\\.\x00-\x1f][^/\\\x00-\x1f]{0,79}$")
 LAUNCHD_PREFIX = "com.mtplx.schedule."
 HB_LABEL = "com.mtplx.homebase"
+WIN_TASK = "MTPLX home base"        # the Task Scheduler task that starts it on Windows
+WIN_RESERVED = re.compile(r"^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(\.|$)", re.I)
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 MIN_INTERVAL = 15 * 60
 
@@ -120,7 +131,7 @@ def atomic_write(path: Path, data, mode: int = 0o600) -> None:
         with os.fdopen(fd, "wb") as f:
             f.write(data.encode("utf-8") if isinstance(data, str) else data)
         os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -129,9 +140,93 @@ def atomic_write(path: Path, data, mode: int = 0o600) -> None:
         raise
 
 
+# Windows: a file that anyone has open cannot be replaced, unless every reader opened it letting
+# others delete it (FILE_SHARE_DELETE; Python's open() leaves that out) and the rename uses POSIX
+# semantics (Windows 10 1607 and later, on NTFS). Then a save never waits for readers, as on a
+# Mac. The Windows test of 2026-12-10 found writers starved by readers without this.
+_K32 = None
+
+
+def _kernel32():
+    global _K32
+    if _K32 is None:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateFileW.restype = wintypes.HANDLE
+        k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                  wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k.SetFileInformationByHandle.restype = wintypes.BOOL
+        k.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        k.CloseHandle.restype = wintypes.BOOL
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        _K32 = (ctypes, wintypes, k)
+    return _K32
+
+
+def _win_open(path, access: int) -> int:
+    """A handle to an existing file that others may read, write and delete (rename over) meanwhile."""
+    ctypes, _, k = _kernel32()
+    h = k.CreateFileW(str(path), access, 7, None, 3, 0x80, None)    # share all; OPEN_EXISTING; NORMAL
+    if not h or h == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return h
+
+
+def read_text(path) -> str:
+    """A data file's text (UTF-8). On Windows, read so that a save can replace it meanwhile."""
+    if not WINDOWS:
+        return Path(path).read_text("utf-8")
+    h = _win_open(path, 0x80000000)                                 # GENERIC_READ
+    try:
+        fd = msvcrt.open_osfhandle(h, os.O_RDONLY)
+    except OSError:
+        _kernel32()[2].CloseHandle(h)
+        raise
+    with os.fdopen(fd, "rb") as f:
+        data = f.read()
+    return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def win_rename_over(src, dst) -> bool:
+    """Rename src over dst even while dst is open for reading. False where Windows cannot (before
+    Windows 10 1607, or not NTFS, or a reader that does not share delete): os.replace then."""
+    ctypes, wintypes, k = _kernel32()
+    try:
+        h = _win_open(src, 0x00010000)                              # DELETE, which renaming needs
+    except OSError:
+        return False
+    try:
+        name = os.path.abspath(str(dst))
+        n = len(name.encode("utf-16-le")) // 2
+
+        class RenameInfo(ctypes.Structure):
+            _fields_ = [("Flags", wintypes.DWORD), ("RootDirectory", wintypes.HANDLE),
+                        ("FileNameLength", wintypes.DWORD), ("FileName", wintypes.WCHAR * (n + 1))]
+        info = RenameInfo(0x1 | 0x2, None, n * 2, name)             # REPLACE_IF_EXISTS | POSIX_SEMANTICS
+        return bool(k.SetFileInformationByHandle(h, 22, ctypes.byref(info), ctypes.sizeof(info)))  # FileRenameInfoEx
+    finally:
+        k.CloseHandle(h)
+
+
+def replace(src, dst) -> None:
+    """os.replace. On Windows a POSIX rename first; if Windows cannot do that, os.replace, retried
+    while another program has the file open."""
+    if WINDOWS and win_rename_over(src, dst):
+        return
+    for i in range(60):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if not WINDOWS or i == 59:
+                raise
+            time.sleep(0.05)
+
+
 def read_json(path: Path, default):
     try:
-        return json.loads(path.read_text("utf-8"))
+        return json.loads(read_text(path))
     except (OSError, ValueError):
         return default
 
@@ -144,12 +239,30 @@ class Locked:
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.f = open(self.path, "a")
-        fcntl.flock(self.f, fcntl.LOCK_EX)
-        return self
+        self.f = open(self.path, "ab")
+        if not WINDOWS:
+            fcntl.flock(self.f, fcntl.LOCK_EX)
+            return self
+        # Windows: a lock on the first byte. Unlike flock it does not wait (LK_LOCK gives up after
+        # 10 s), so wait here; the lock goes when its holder closes the file or exits.
+        t0 = time.monotonic()
+        while True:
+            try:
+                self.f.seek(0)
+                msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
+                return self
+            except OSError:
+                if time.monotonic() - t0 > 120:
+                    self.f.close()
+                    raise Fail("%s stayed locked for 2 minutes" % self.path)
+                time.sleep(0.02)
 
     def __exit__(self, *exc):
-        fcntl.flock(self.f, fcntl.LOCK_UN)
+        if WINDOWS:
+            self.f.seek(0)
+            msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(self.f, fcntl.LOCK_UN)
         self.f.close()
 
 
@@ -159,7 +272,17 @@ def slugify(title: str) -> str:
     """Same rule as the OpenCode plugin and the chat page: letters and digits, '-' between."""
     s = unicodedata.normalize("NFKC", str(title or "")).lower()
     s = re.sub(r"[\W_]+", "-", s).strip("-")[:60].rstrip("-")
+    if WINDOWS and WIN_RESERVED.match(s):
+        s += "-note"                    # "con", "nul", ... name devices on Windows, not files
     return s or "note"
+
+
+def slug_ok(slug) -> bool:
+    """A note name that is a plain file name here (on Windows also not a reserved or invalid one)."""
+    slug = str(slug or "")
+    if not SLUG_OK.match(slug):
+        return False
+    return not WINDOWS or not (re.search(r'[<>:"|?*]', slug) or slug[-1] in ". " or WIN_RESERVED.match(slug))
 
 
 STOP = set("the and for with that this from have what your about into when where which will would "
@@ -202,7 +325,7 @@ def note_file(n: dict) -> str:
 
 def read_profile() -> str:
     try:
-        return PROFILE.read_text("utf-8").strip()
+        return read_text(PROFILE).strip()
     except OSError:
         return ""
 
@@ -217,7 +340,7 @@ def list_notes() -> list:
         if f.name.startswith("."):
             continue
         try:
-            n = parse_note(f.stem, f.read_text("utf-8"))
+            n = parse_note(f.stem, read_text(f))
             n["updated"] = int(f.stat().st_mtime * 1000)
             out.append(n)
         except OSError:
@@ -308,7 +431,7 @@ def memory_put_profile(text: str) -> None:
 
 def memory_put_note(slug: str, title: str, text: str) -> dict:
     slug = str(slug or "")
-    if not SLUG_OK.match(slug):
+    if not slug_ok(slug):
         raise Fail("bad note name")
     title = re.sub(r"\s+", " ", str(title or "")).strip()[:80] or slug
     text = str(text or "").replace("\r\n", "\n").strip()
@@ -322,7 +445,7 @@ def memory_put_note(slug: str, title: str, text: str) -> dict:
 
 
 def memory_delete_note(slug: str) -> bool:
-    if not SLUG_OK.match(str(slug or "")):
+    if not slug_ok(slug):
         raise Fail("bad note name")
     with Locked(PROFILE):
         try:
@@ -417,8 +540,8 @@ def credentials() -> tuple:
             pass
         base = base or (read_json(HB_CONF, {}).get("host") or "https://mtplx-host.taild96075.ts.net")
     if not key.startswith("mtr_"):
-        raise Fail("no MTPLX key found: run mtplx-homebase-install.sh again (it asks for it), or put "
-                   "your key alone in %s (chmod 600)" % HB_KEY)
+        raise Fail("no MTPLX key found: run the home base installer again (it asks for it), or put "
+                   "your key alone in %s (readable by your account only)" % HB_KEY)
     return base.rstrip("/"), key
 
 
@@ -586,16 +709,58 @@ def update_schedule(sid: str, **change) -> Optional[dict]:
     return None
 
 
-def local_tz() -> dict:
-    """This Mac's time zone, which schedules run in: its IANA name when known (the page shows times
-    in it and tells the model), and the current offset from UTC in minutes."""
-    name = ""
+# Windows names its time zones its own way. Windows 10 (1903) and later map them with their own copy
+# of ICU; these common ones (CLDR's mapping) are for when that is missing.
+WIN_TZ = {"Pacific Standard Time": "America/Los_Angeles", "Mountain Standard Time": "America/Denver",
+          "US Mountain Standard Time": "America/Phoenix", "Central Standard Time": "America/Chicago",
+          "Eastern Standard Time": "America/New_York", "Alaskan Standard Time": "America/Anchorage",
+          "Hawaiian Standard Time": "Pacific/Honolulu", "Atlantic Standard Time": "America/Halifax",
+          "Canada Central Standard Time": "America/Regina", "Newfoundland Standard Time": "America/St_Johns",
+          "GMT Standard Time": "Europe/London", "W. Europe Standard Time": "Europe/Berlin",
+          "Romance Standard Time": "Europe/Paris", "Central Europe Standard Time": "Europe/Budapest",
+          "China Standard Time": "Asia/Shanghai", "Taipei Standard Time": "Asia/Taipei",
+          "Tokyo Standard Time": "Asia/Tokyo", "Korea Standard Time": "Asia/Seoul",
+          "Singapore Standard Time": "Asia/Singapore", "India Standard Time": "Asia/Calcutta",
+          "AUS Eastern Standard Time": "Australia/Sydney", "UTC": "Etc/UTC"}
+
+
+def windows_tz() -> str:
+    """The IANA name of Windows' time zone, or ""."""
     try:
-        path = os.path.realpath("/etc/localtime")
-        if "zoneinfo/" in path:
-            name = path.split("zoneinfo/", 1)[1]
-    except OSError:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation") as k:
+            win = str(winreg.QueryValueEx(k, "TimeZoneKeyName")[0]).strip("\x00 ")
+    except (ImportError, OSError):
+        return ""
+    try:
+        import ctypes
+        f = ctypes.WinDLL("icu.dll").ucal_getTimeZoneIDForWindowsID
+        f.restype = ctypes.c_int32
+        f.argtypes = [ctypes.c_wchar_p, ctypes.c_int32, ctypes.c_char_p, ctypes.c_wchar_p,
+                      ctypes.c_int32, ctypes.POINTER(ctypes.c_int)]
+        buf, status = ctypes.create_unicode_buffer(80), ctypes.c_int(0)
+        n = f(win, -1, None, buf, 80, ctypes.byref(status))
+        if status.value <= 0 and 0 < n < 80:        # ICU: 0 or below is success
+            return buf.value[:n]
+    except (ImportError, OSError, AttributeError):
         pass
+    return WIN_TZ.get(win, "")
+
+
+def local_tz() -> dict:
+    """This computer's time zone, which schedules run in: its IANA name when known (the page shows
+    times in it and tells the model), and the current offset from UTC in minutes."""
+    name = ""
+    if WINDOWS:
+        name = windows_tz()
+    else:
+        try:
+            path = os.path.realpath("/etc/localtime")
+            if "zoneinfo/" in path:
+                name = path.split("zoneinfo/", 1)[1]
+        except OSError:
+            pass
     off = -(time.altzone if time.localtime().tm_isdst > 0 else time.timezone) // 60
     return {"tz": name or time.strftime("%Z"), "utc_offset": off}
 
@@ -660,7 +825,7 @@ def launchd_path(sid: str) -> Path:
 
 
 def launchctl(*args) -> None:
-    if os.environ.get("MTPLX_NO_LAUNCHD"):
+    if os.environ.get("MTPLX_NO_LAUNCHD") or not MAC:
         return
     subprocess.run(["launchctl"] + list(args), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -669,7 +834,7 @@ def launchd_restart(label: str, path: Path) -> bool:
     """Stop the job if it runs, then start it from `path`. Right after a bootout, bootstrap can fail
     for a moment while launchd is still removing the old copy, so it is retried for up to 10 s.
     (On 2026-12-10 an update left the owner's home base stopped that way.) True once it is loaded."""
-    if os.environ.get("MTPLX_NO_LAUNCHD"):
+    if os.environ.get("MTPLX_NO_LAUNCHD") or not MAC:
         return True
     dom = "gui/%d" % os.getuid()
     launchctl("bootout", "%s/%s" % (dom, label))
@@ -683,7 +848,7 @@ def launchd_restart(label: str, path: Path) -> bool:
 
 
 def install_launchd(s: dict) -> None:
-    if os.environ.get("MTPLX_NO_LAUNCHD"):
+    if os.environ.get("MTPLX_NO_LAUNCHD") or not MAC:
         return
     LOGS.mkdir(parents=True, exist_ok=True)
     path = launchd_path(s["id"])
@@ -692,6 +857,8 @@ def install_launchd(s: dict) -> None:
 
 
 def remove_launchd(sid: str) -> None:
+    if not MAC:                         # no launchd (and no os.getuid) on Windows
+        return
     launchctl("bootout", "gui/%d/%s%s" % (os.getuid(), LAUNCHD_PREFIX, sid))
     try:
         launchd_path(sid).unlink()
@@ -700,6 +867,9 @@ def remove_launchd(sid: str) -> None:
 
 
 def add_schedule(s: dict) -> dict:
+    if not is_home_base() and not MAC and not os.environ.get("MTPLX_NO_LAUNCHD"):
+        raise Fail("on Windows, schedules run in a home base: run mtplx-homebase-install.ps1, or "
+                   "`mtplx-assist home use <address>` to use your home base elsewhere")
     with Locked(SCHEDULES):
         items = load_schedules()
         if len(items) >= 50:
@@ -802,7 +972,7 @@ def run_agent(base: str, key: str, s: dict, model: str, system: str, deadline: f
             files = []
             for f in res.get("files") or []:
                 rel = str(f.get("path") or "")
-                if not rel or rel.startswith("/") or ".." in rel.split("/"):
+                if not safe_rel(rel):
                     continue
                 url = "%s/tasks/v1/agent/tasks/%s/files/%s" % (
                     base, tid, "/".join(urllib.parse.quote(p) for p in rel.split("/")))
@@ -823,6 +993,15 @@ def run_agent(base: str, key: str, s: dict, model: str, system: str, deadline: f
         # (the host deletes it after 48 hours); otherwise clean up now
         if not (done and keep_task):
             http("DELETE", "%s/tasks/v1/agent/tasks/%s" % (base, tid), key, timeout=30)
+
+
+def safe_rel(rel: str) -> bool:
+    """A file path from the host's task server that stays inside the result folder here."""
+    if not rel or rel.startswith("/") or ".." in rel.split("/") or "\x00" in rel:
+        return False
+    # Windows also reads \ as a separator, C: as a drive and a:b as a hidden stream of a
+    return not WINDOWS or not (re.search(r'[\\:*?"<>|]', rel)
+                               or any(WIN_RESERVED.match(x) or x[-1:] in (".", " ") for x in rel.split("/")))
 
 
 def notify(title: str, text: str) -> None:
@@ -1308,6 +1487,31 @@ def log(msg: str) -> None:
     sys.stderr.flush()
 
 
+def log_to_file() -> None:
+    """Windows runs the home base without a console (pythonw.exe), so its output goes to
+    logs/homebase.log, as launchd does on a Mac. Past 5 MB the old log becomes homebase.log.1."""
+    LOGS.mkdir(parents=True, exist_ok=True)
+    path = LOGS / "homebase.log"
+    try:
+        if path.stat().st_size > 5 * 1024 * 1024:
+            replace(path, path.with_name("homebase.log.1"))
+    except OSError:
+        pass
+    sys.stdout = sys.stderr = open(path, "a", encoding="utf-8", errors="backslashreplace", buffering=1)
+
+
+class HomeServer(ThreadingHTTPServer):
+    daemon_threads = True
+    # On Windows SO_REUSEADDR lets a second program take the same port, so it is off there and
+    # the port is held exclusively instead.
+    allow_reuse_address = not WINDOWS
+
+    def server_bind(self):
+        if WINDOWS and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def make_handler(home: Home):
     class H(BaseHTTPRequestHandler):
         server_version = "mtplx-home/" + VERSION
@@ -1508,7 +1712,7 @@ def make_handler(home: Home):
 def serve(port: Optional[int] = None, ready=None) -> None:
     conf = read_json(HB_CONF, None)
     if not conf or not conf.get("owner"):
-        raise Fail("this Mac is not set up as a home base: run `mtplx-assist home setup`")
+        raise Fail("this computer is not set up as a home base: run `mtplx-assist home setup`")
     try:
         _, key = credentials()
     except Fail:
@@ -1524,13 +1728,228 @@ def serve(port: Optional[int] = None, ready=None) -> None:
             raise Fail("this home base was set up by an older version: run mtplx-homebase-install.sh again")
     home = Home(conf, host_hash(key) if key else "")
     port = port if port is not None else (conf.get("port") or DEFAULT_PORT)
-    srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(home))
-    srv.daemon_threads = True
+    tries = 0
+    while True:
+        try:
+            srv = HomeServer(("127.0.0.1", port), make_handler(home))
+            break
+        except OSError as e:
+            # Windows has no launchd to start it again later: wait for the port (an older copy
+            # still stopping, or another program) instead of exiting
+            if not WINDOWS:
+                raise
+            tries += 1
+            if tries in (1, 30) or tries % 120 == 0:
+                log("port %d is in use (%s); trying again every %d s" % (port, e, 2 if tries < 30 else 30))
+            time.sleep(2 if tries < 30 else 30)
+    if WINDOWS:
+        atomic_write(HOME / "homebase.pid", "%d\n" % os.getpid())
     threading.Thread(target=home.scheduler, daemon=True).start()
     log("home base listening on 127.0.0.1:%d" % srv.server_address[1])
     if ready:
         ready(srv, home)
     srv.serve_forever()
+
+
+# ---------------------------------------------------------------------- Windows: starting it
+#
+# A Task Scheduler task in the person's own account starts the home base when they log in, like
+# launchd on a Mac. Windows lets an account without admin rights register one whose logon trigger
+# names that same account (MS-TSCH 3.2.5.1.1). If a policy forbids it, a file in the Startup
+# folder does the same, without Task Scheduler's restart after a failure.
+
+def win_run(*args) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError as e:
+        return subprocess.CompletedProcess(list(args), 1, str(e).encode())
+
+
+def win_out(r: subprocess.CompletedProcess) -> str:
+    return (r.stdout or b"").decode("utf-8", "replace").strip()[:300]
+
+
+def win_python() -> str:
+    """pythonw.exe beside the Python running this: the same Python, without a console window."""
+    exe = Path(sys.executable)
+    if exe.name.lower().startswith("python"):
+        w = exe.with_name("pythonw" + exe.name[len("python"):])
+        if w.exists():
+            return str(w)
+    return str(exe)
+
+
+def win_user() -> str:
+    """This account as Task Scheduler names it: its SID, else DOMAIN\\name."""
+    m = re.search(rb'"(S-1-[0-9-]+)"', win_run("whoami", "/user", "/fo", "csv", "/nh").stdout or b"")
+    if m:
+        return m.group(1).decode()
+    return "%s\\%s" % (os.environ.get("USERDOMAIN", ""), os.environ.get("USERNAME", ""))
+
+
+def win_task_xml(command: str, script: str, user: str, workdir: str) -> str:
+    """The task: at this account's logon, `pythonw mtplx-assist home serve`, no time limit, also on
+    battery, restarted every minute if it fails."""
+    e = lambda x: str(x).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+    return """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>MTPLX home base: your memory, chats and schedules for all your devices (mtplx-assist home serve)</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>%(user)s</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>%(user)s</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>6</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>%(cmd)s</Command>
+      <Arguments>"%(script)s" home serve</Arguments>
+      <WorkingDirectory>%(dir)s</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+""" % {"user": e(user), "cmd": e(command), "script": e(script), "dir": e(workdir)}
+
+
+def win_startup_file() -> Path:
+    appdata = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+    return appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "mtplx-homebase.cmd"
+
+
+def win_has_task() -> bool:
+    return win_run("schtasks", "/Query", "/TN", WIN_TASK).returncode == 0
+
+
+def win_stop() -> None:
+    """Stop the running home base: the task's copy, and one started any other way (its pid file)."""
+    if os.environ.get("MTPLX_NO_LAUNCHD"):
+        return
+    win_run("schtasks", "/End", "/TN", WIN_TASK)
+    pidfile = HOME / "homebase.pid"
+    try:
+        pid = int(pidfile.read_text("utf-8").strip())
+    except (OSError, ValueError):
+        return
+    # only if that process is still a Python (a pid can be reused once its process is gone)
+    r = win_run("tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH")
+    if re.search(rb'^"pythonw?[0-9.]*\.exe","%d"' % pid, r.stdout or b"", re.I | re.M):
+        try:
+            os.kill(pid, signal.SIGTERM)        # TerminateProcess on Windows
+        except OSError:
+            pass
+    try:
+        pidfile.unlink()
+    except OSError:
+        pass
+    time.sleep(1)
+
+
+def win_install(script: Path) -> str:
+    """Register the task (or the Startup file) and start the home base now. Returns how it starts."""
+    if os.environ.get("MTPLX_NO_LAUNCHD"):
+        return "test"
+    win_stop()                                  # an older copy keeps the port and the old code
+    pyw, startup = win_python(), win_startup_file()
+    xml = LOGS / "homebase-task.xml"
+    atomic_write(xml, win_task_xml(pyw, str(script), win_user(), str(HOME)).encode("utf-16"), 0o600)
+    r = win_run("schtasks", "/Create", "/TN", WIN_TASK, "/XML", str(xml), "/F")
+    try:
+        xml.unlink()
+    except OSError:
+        pass
+    if r.returncode == 0:
+        try:
+            startup.unlink()                    # from an earlier setup that could not use the task
+        except OSError:
+            pass
+        if win_run("schtasks", "/Run", "/TN", WIN_TASK).returncode == 0:
+            return "task"
+    else:
+        log("Task Scheduler did not take the task (%s); using the Startup folder instead" % win_out(r))
+        # chcp 65001: the paths are UTF-8 (a user name can be 张三)
+        atomic_write(startup, '@chcp 65001 >nul\r\n@start "" "%s" "%s" home serve\r\n' % (pyw, script), 0o600)
+    # start it now ourselves: detached, so closing this window does not stop it
+    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    for extra in (getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0), 0):
+        try:
+            subprocess.Popen([pyw, str(script), "home", "serve"], cwd=str(HOME), creationflags=flags | extra,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             close_fds=True)
+            return "task" if r.returncode == 0 else "startup"
+        except OSError:
+            continue
+    return "task" if r.returncode == 0 else "startup"
+
+
+def win_uninstall() -> None:
+    win_stop()
+    if not os.environ.get("MTPLX_NO_LAUNCHD") and win_has_task():
+        win_run("schtasks", "/Delete", "/TN", WIN_TASK, "/F")
+    for f in (win_startup_file(), HOME / "homebase.pid"):
+        try:
+            f.unlink()
+        except OSError:
+            pass
+
+
+def tailscale_info(ts: str, port: int) -> dict:
+    """For the Windows installer: this computer's tailnet name, whether `tailscale serve` is free,
+    ours (only 127.0.0.1:port, on 443) or busy (other settings, left alone), and whether Funnel puts
+    it on the internet. Same rules as the Mac installer's serve_state, funnel_on and dns_name."""
+    def run_json(*args):
+        try:
+            r = subprocess.run([ts] + list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               stdin=subprocess.DEVNULL, timeout=30,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            v = json.loads(r.stdout.decode("utf-8", "replace") or "{}")
+            return v if isinstance(v, dict) else {}
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return {}
+    name = str((run_json("status", "--json").get("Self") or {}).get("DNSName") or "").rstrip(".")
+    cfg = run_json("serve", "status", "--json")
+    proxies = [str((h or {}).get("Proxy") or "") for w in (cfg.get("Web") or {}).values()
+               for h in ((w or {}).get("Handlers") or {}).values()]
+    ours = [x for x in proxies if x.rstrip("/") in ("http://127.0.0.1:%d" % port, "http://localhost:%d" % port)]
+    if not cfg:
+        state = "free"
+    elif ours and len(proxies) == len(ours) and set((cfg.get("TCP") or {}).keys()) <= {"443"}:
+        state = "ours"
+    else:
+        state = "busy"
+    return {"name": name, "serve": state, "funnel": any((cfg.get("AllowFunnel") or {}).values())}
 
 
 def home_setup(port: int, origins: list, quiet: bool = False) -> None:
@@ -1545,6 +1964,16 @@ def home_setup(port: int, origins: list, quiet: bool = False) -> None:
         remove_launchd(s["id"])
     script = HOME / "bin" / "mtplx-assist"
     LOGS.mkdir(parents=True, exist_ok=True)
+    if WINDOWS:
+        how = win_install(script)
+        if quiet:
+            return
+        print("This PC is now your home base (127.0.0.1:%d, started %s)." %
+              (port, "by Task Scheduler when you log in" if how == "task" else "from your Startup folder"))
+        print("To reach it from your other devices over your tailnet only, run once:")
+        print("  tailscale serve --bg http://127.0.0.1:%d" % port)
+        print("Then use https://<this PC's name>.<your tailnet>.ts.net as the home base address.")
+        return
     plist = {"Label": HB_LABEL, "ProgramArguments": ["/usr/bin/python3", str(script), "home", "serve"],
              "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background",
              "StandardOutPath": str(LOGS / "homebase.log"), "StandardErrorPath": str(LOGS / "homebase.log")}
@@ -1562,7 +1991,10 @@ def home_setup(port: int, origins: list, quiet: bool = False) -> None:
 
 def uninstall() -> None:
     """Stop the home base and remove every schedule job. Memory, chats, schedules stay."""
-    launchctl("bootout", "gui/%d/%s" % (os.getuid(), HB_LABEL))
+    if WINDOWS:
+        win_uninstall()
+    else:
+        launchctl("bootout", "gui/%d/%s" % (os.getuid(), HB_LABEL))
     for f in [Path.home() / "Library" / "LaunchAgents" / (HB_LABEL + ".plist"), HB_CONF]:
         try:
             f.unlink()
@@ -1580,7 +2012,7 @@ def check_key() -> str:
     try:
         st, v = http("GET", base + "/v1/models", key, timeout=20)
     except OSError as e:
-        raise Fail("could not reach the host at %s (%s): is this Mac on its tailnet?" % (base, e))
+        raise Fail("could not reach the host at %s (%s): is this computer on its tailnet?" % (base, e))
     if st in (401, 403):
         raise Fail("the host did not accept this key")
     if st != 200:
@@ -1589,7 +2021,10 @@ def check_key() -> str:
 
 
 def home_stop() -> None:
-    launchctl("bootout", "gui/%d/%s" % (os.getuid(), HB_LABEL))
+    if WINDOWS:
+        win_uninstall()
+    else:
+        launchctl("bootout", "gui/%d/%s" % (os.getuid(), HB_LABEL))
     path = Path.home() / "Library" / "LaunchAgents" / (HB_LABEL + ".plist")
     try:
         path.unlink()
@@ -1601,7 +2036,8 @@ def home_stop() -> None:
         pass
     for s in load_schedules():          # back to the laptop level: launchd runs them
         install_launchd(s)
-    print("Home base stopped. Your memory, chats and schedules stay in %s." % HOME)
+    print("Home base stopped. Your memory, chats and schedules stay in %s." % HOME +
+          ("" if MAC else " Schedules wait until this PC is a home base again."))
 
 
 # ---------------------------------------------------------------------- command line
@@ -1715,6 +2151,8 @@ def main(argv: list) -> int:
             home_setup(port, origins, quiet)
             return 0
         if sub == "serve":
+            if WINDOWS:
+                log_to_file()
             serve()
             return 0
         if sub == "use":
@@ -1741,10 +2179,15 @@ def main(argv: list) -> int:
         if sub == "stop":
             home_stop()
             return 0
+        if sub == "tailscale":      # for the Windows installer: home tailscale <tailscale command> <port>
+            if len(rest) != 3 or not rest[2].isdigit():
+                raise Fail("usage: home tailscale <path to tailscale> <port>")
+            print(json.dumps(tailscale_info(rest[1], int(rest[2]))))
+            return 0
         if sub == "status":
             conf = read_json(HB_CONF, None)
             if not conf:
-                print("This Mac is not a home base.%s" % (" It uses the one at %s." % remote_home()
+                print("This computer is not a home base.%s" % (" It uses the one at %s." % remote_home()
                                                           if remote_home() else ""))
                 return 0
             try:
@@ -1859,6 +2302,40 @@ def selftest() -> int:
         ok(score("天气预报", {"title": "天气", "text": ""}) >= 3, "CJK bigram match")
         ok(json.loads(strip_jsonc('{"a": "x//y", /* c */ "b": [1,], // z\n}')) == {"a": "x//y", "b": [1]},
            "jsonc strip keeps // in strings")
+
+        # --- Windows rules (pure functions, so they are checked on any system)
+        global WINDOWS
+        was = WINDOWS
+        try:
+            WINDOWS = True
+            ok(slugify("Con") == "con-note" and slugify("AUX.txt") == "aux-txt" and slugify("nul") == "nul-note",
+               "Windows: device names never become note files")
+            ok(slug_ok("garden") and not slug_ok("con") and not slug_ok("a:b") and not slug_ok("x.")
+               and not slug_ok('a"b'), "Windows: reserved and invalid note names are refused")
+            ok(safe_rel("out/report.txt") and not safe_rel("..\\x") and not safe_rel("C:/x")
+               and not safe_rel("a\\..\\..\\x") and not safe_rel("a:b") and not safe_rel("nul")
+               and not safe_rel("a/lpt1.txt"), "Windows: agent files stay in their folder")
+            WINDOWS = False
+            ok(slugify("Con") == "con" and slug_ok("a:b") and safe_rel("a:b") and not safe_rel("../x")
+               and not safe_rel("/etc/x"), "elsewhere the old rules hold")
+        finally:
+            WINDOWS = was
+        import xml.etree.ElementTree as ET
+        tx = win_task_xml("C:\\Py\\pythonw.exe", "C:\\Users\\a&b\\.mtplx\\bin\\mtplx-assist",
+                          "S-1-5-21-1-2-3-1001", "C:\\Users\\a&b\\.mtplx")
+        ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+        root = ET.fromstring(tx.split("?>", 1)[1])
+        ok(root.find("t:Actions/t:Exec/t:Command", ns).text == "C:\\Py\\pythonw.exe"
+           and root.find("t:Actions/t:Exec/t:Arguments", ns).text
+           == '"C:\\Users\\a&b\\.mtplx\\bin\\mtplx-assist" home serve', "Windows task: the command")
+        ok(root.find("t:Triggers/t:LogonTrigger/t:UserId", ns).text
+           == root.find("t:Principals/t:Principal/t:UserId", ns).text == "S-1-5-21-1-2-3-1001"
+           and root.find("t:Principals/t:Principal/t:LogonType", ns).text == "InteractiveToken",
+           "Windows task: at this account's logon, as this account (allowed without admin rights)")
+        ok(root.find("t:Settings/t:ExecutionTimeLimit", ns).text == "PT0S"
+           and root.find("t:Settings/t:StopIfGoingOnBatteries", ns).text == "false"
+           and tx.encode("utf-16")[:2] in (b"\xff\xfe", b"\xfe\xff"), "Windows task: no time limit, UTF-16")
+        ok(isinstance(local_tz()["utc_offset"], int), "time zone")
 
         # --- the installer's key check
         ok("accepts your key" in check_key(), "check: key accepted")
@@ -2185,7 +2662,8 @@ def selftest() -> int:
 
             st, v = http("GET", hb + "/api/push", H)
             ok(st == 200 and v["ok"] and len(unb64u(v["key"])) == 65 and v["devices"] == [], "push key, no devices")
-            ok(read_json(VAPID_FILE, {}).get("d") and VAPID_FILE.stat().st_mode & 0o077 == 0,
+            # (Windows has no such mode bits: there the folder's access list keeps it private)
+            ok(read_json(VAPID_FILE, {}).get("d") and (WINDOWS or VAPID_FILE.stat().st_mode & 0o077 == 0),
                "the signing key is saved, readable by this account only")
             st, v = http("POST", hb + "/api/push/subscribe", H, {"subscription": sub, "label": "iPhone", "lang": "en"})
             ok(st == 200 and v["id"] == push_id(sub["endpoint"]), "a device turns notifications on")
@@ -2250,6 +2728,12 @@ def selftest() -> int:
 
 
 if __name__ == "__main__":
+    if WINDOWS:     # a pipe on Windows uses the old code page, which cannot show every character
+        for _stream in (sys.stdout, sys.stderr):
+            try:
+                _stream.reconfigure(errors="backslashreplace")
+            except (AttributeError, ValueError):
+                pass
     try:
         sys.exit(main(sys.argv[1:]))
     except Fail as e:

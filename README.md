@@ -8,6 +8,10 @@ at the shared MTPLX model router on the host MacBook. There are two installers:
 | `mtplx-client-install.sh` | macOS only (the script exits on other systems) |
 | `mtplx-client-install.ps1` | Windows |
 
+The optional home base (memory, chats and schedules on one always-on computer of yours) has
+its own installers: `mtplx-homebase-install.sh` (macOS) and `mtplx-homebase-install.ps1`
+(Windows). See [MEMORY_AND_SCHEDULES.md](MEMORY_AND_SCHEDULES.md).
+
 ## What you get
 
 Six local MTPLX models run on the host via a FIFO RAM queue/router
@@ -118,10 +122,10 @@ OpenCode can remember things about you: type `/memory on`. It saves what you ask
 and lasting facts it learns on its own, and tells you in one line each time it saves. The
 client installer adds only this plugin, and it does nothing until you turn it on.
 
-An always-on Mac of yours can also be a **home base** that keeps your memory, chats and
-schedules for all your devices, and can notify your phone when a schedule finishes. It has a
-separate installer, `mtplx-homebase-install.sh`, that you run on that one Mac only. None of
-this is stored on the shared host. How to:
+An always-on Mac or Windows PC of yours can also be a **home base** that keeps your memory,
+chats and schedules for all your devices, and can notify your phone when a schedule finishes.
+It has a separate installer, `mtplx-homebase-install.sh` (Mac) or `mtplx-homebase-install.ps1`
+(Windows), that you run on that one computer only. None of this is stored on the shared host. How to:
 [MEMORY_AND_SCHEDULES.md](MEMORY_AND_SCHEDULES.md).
 
 ## Prerequisites

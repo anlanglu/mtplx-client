@@ -23,7 +23,8 @@
 
     It also installs the mtplx-memory plugin, off until you run /memory on in
     OpenCode: it remembers what you ask it to, in ~/.mtplx/memory on this PC.
-    /memory home <address> uses your home base instead (set up separately, on a Mac).
+    /memory home <address> uses your home base instead (set up separately, on a
+    Mac or a Windows PC: mtplx-homebase-install.ps1).
 
     Only prompts and streamed completion tokens cross the wire — the session,
     files and tool output stay on this machine. That is what keeps it usable on a
@@ -2367,7 +2368,7 @@ export default Plugin.define({
 
 # >>> memory plugin (a copy of plugins/mtplx-memory/: run embed.py after editing it)
 # Memory is opt-in: the plugin registers no tools until the person runs /memory on in
-# OpenCode. /memory home <address> uses a home base (set up separately, on a Mac).
+# OpenCode. /memory home <address> uses a home base (set up separately, on a Mac or a PC).
 if (-not (Test-Path $MEMORY_PLUGIN_DIR)) {
     New-Item -ItemType Directory -Path $MEMORY_PLUGIN_DIR -Force | Out-Null
 }

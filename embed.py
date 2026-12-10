@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Copy the memory plugin and mtplx-assist.py into the installers that carry them.
 
-  plugins/mtplx-memory/  ->  mtplx-client-install.sh and .ps1   (everyone; off until /memory on)
-  mtplx-assist.py        ->  mtplx-homebase-install.sh          (only the home base setup)
+  plugins/mtplx-memory/  ->  mtplx-client-install.sh and .ps1     (everyone; off until /memory on)
+  mtplx-assist.py        ->  mtplx-homebase-install.sh and .ps1   (only the home base setup)
 
 The installers carry these files as text between ">>> ..." and "<<< ..." markers, and the
 copies must stay byte-identical. After editing a source file, run:
@@ -91,7 +91,7 @@ P0, P1 = "# >>> memory plugin", "# <<< memory plugin\n"
 ps_block = (
     "\n" + P0 + " (a copy of plugins/mtplx-memory/: run embed.py after editing it)\n"
     "# Memory is opt-in: the plugin registers no tools until the person runs /memory on in\n"
-    "# OpenCode. /memory home <address> uses a home base (set up separately, on a Mac).\n"
+    "# OpenCode. /memory home <address> uses a home base (set up separately, on a Mac or a PC).\n"
     "if (-not (Test-Path $MEMORY_PLUGIN_DIR)) {\n"
     "    New-Item -ItemType Directory -Path $MEMORY_PLUGIN_DIR -Force | Out-Null\n"
     "}\n"
@@ -124,7 +124,8 @@ ps = once(ps, "      5. Logs Tailscale in (prints a URL you click exactly once)\
           "      5. Logs Tailscale in (prints a URL you click exactly once)\n\n"
           "    It also installs the mtplx-memory plugin, off until you run /memory on in\n"
           "    OpenCode: it remembers what you ask it to, in ~/.mtplx/memory on this PC.\n"
-          "    /memory home <address> uses your home base instead (set up separately, on a Mac).\n")
+          "    /memory home <address> uses your home base instead (set up separately, on a\n"
+          "    Mac or a Windows PC: mtplx-homebase-install.ps1).\n")
 ps_path.write_text(ps, "utf-8")
 
 # ---------------------------------------------------------------- home base (.sh)
@@ -142,4 +143,18 @@ i, j = hb.index(H0), hb.index(H1) + len(H1)
 hb = hb[:i] + hb_block + hb[j:]
 hb_path.write_text(hb, "utf-8")
 
-print("embedded: client sh", len(sh), "ps1", len(ps), "homebase sh", len(hb))
+# ---------------------------------------------------------------- home base, Windows (.ps1)
+# A single-quoted here-string: nothing in it is special, and it ends at the first line that
+# starts with '@ (checked above). Its value leaves out the last newline; the installer adds it.
+hp_path = R / "mtplx-homebase-install.ps1"
+hp = hp_path.read_text("utf-8").lstrip("\ufeff")
+assert hp.count(H0) == 1 and hp.count(H1) == 1, "Windows home base installer markers"
+hp_block = (
+    H0 + " (a copy of mtplx-assist.py: run embed.py after editing that file)\n"
+    "$AssistText = @'\n" + assist + "'@\n"
+    + H1)
+i, j = hp.index(H0), hp.index(H1) + len(H1)
+hp = hp[:i] + hp_block + hp[j:]
+hp_path.write_text("\ufeff" + hp, "utf-8")     # the BOM: Windows PowerShell 5.1 reads the file as UTF-8
+
+print("embedded: client sh", len(sh), "ps1", len(ps), "homebase sh", len(hb), "ps1", len(hp))

@@ -11,16 +11,16 @@ Everything here is off until you turn it on. If you never touch it, nothing chan
 | Level | You need | Memory | Schedules | Chats |
 |---|---|---|---|---|
 | **None** (default) | nothing | none | none | each device keeps its own |
-| **Laptop only** | the client installer (memory); `mtplx-homebase-install.sh --laptop` for schedules | files on your computer; the chat page keeps its own in the browser | run while your Mac is awake | each device keeps its own |
-| **Home base** | one always-on Mac of yours, on your own Tailscale, set up with `mtplx-homebase-install.sh` | on that Mac | run at any hour | the same on every device |
+| **Laptop only** | the client installer (memory); `mtplx-homebase-install.sh --laptop` for schedules (Mac only) | files on your computer; the chat page keeps its own in the browser | run while your Mac is awake | each device keeps its own |
+| **Home base** | one always-on Mac or Windows PC of yours, on your own Tailscale, set up with `mtplx-homebase-install.sh` (Mac) or `mtplx-homebase-install.ps1` (Windows) | on that computer | run at any hour | the same on every device |
 
 Two separate installers:
 
 - **The client installer** (`mtplx-client-install.sh` / `.ps1`) goes on every computer you
   use the host from. All it adds for memory is the OpenCode memory plugin, which does
   nothing until you type `/memory on`. It installs no server and no background jobs.
-- **The home base installer** (`mtplx-homebase-install.sh`, Mac only) goes on the one Mac
-  you want as your home base, and nowhere else.
+- **The home base installer** (`mtplx-homebase-install.sh` for a Mac, `mtplx-homebase-install.ps1`
+  for Windows) goes on the one computer you want as your home base, and nowhere else.
 
 Moving up keeps everything: when a browser connects to a home base, the chat page adds that
 browser's memory to it (skipping lines it already has), and the files are the same format at
@@ -53,7 +53,7 @@ Your memory is plain text you can edit:
 `/memory status` shows where it lives and how full it is. `/memory off` (then restart)
 starts conversations without it; nothing is deleted. Memory never keeps passwords or keys.
 
-With a home base, type `/memory home https://<your-mac>.<your-tailnet>.ts.net` (then
+With a home base, type `/memory home https://<your-home-base>.<your-tailnet>.ts.net` (then
 restart) and OpenCode uses the memory there instead; `/memory home off` goes back to the
 files on this computer. This works on Windows too.
 
@@ -71,12 +71,13 @@ don't see it, and it's lost if the browser's data for the site is cleared (Safar
 it after about 7 days without a visit). Settings says so. With a home base, every device
 shares it.
 
-## Schedules (on a Mac)
+## Schedules
 
 With a home base, add schedules in the chat page: just ask in a chat ("every weekday at 7, give
 me…"), or use Settings → Home base → Add a schedule. You can also use `mtplx-assist` on the home
-base Mac. Without one, run `mtplx-homebase-install.sh --laptop`
-on your Mac first: it installs `mtplx-assist` but starts no home base.
+base itself (on Windows, in PowerShell: `python ~\.mtplx\bin\mtplx-assist schedule list`).
+Without one, on a Mac, run `mtplx-homebase-install.sh --laptop` first: it installs
+`mtplx-assist` but starts no home base. On Windows, schedules need a home base.
 
 ```sh
 ~/.mtplx/bin/mtplx-assist schedule add "weekdays 08:00" "Summarise this week's news about home batteries"
@@ -104,14 +105,14 @@ runs when it wakes), and macOS shows a notification when the result is ready. A 
 can notify your phone and other devices instead (see "Notifications when a schedule
 finishes" below).
 
-## Home base (an always-on Mac)
+## Home base (an always-on Mac or Windows PC)
 
-You need one Mac that stays on, logged in to Tailscale on your own tailnet. Your other
+You need one computer that stays on, logged in to Tailscale on your own tailnet. Your other
 devices must be on that tailnet too, unless you make the home base public (below). OpenCode
 doesn't have to be installed on it.
 
 1. Download `mtplx-homebase-install.sh` (from the same release as the client installer)
-   and run it on that Mac:
+   and run it on that Mac (Windows: see "A Windows PC as your home base" below):
    ```sh
    chmod +x mtplx-homebase-install.sh
    ./mtplx-homebase-install.sh
@@ -138,16 +139,45 @@ doesn't have to be installed on it.
 
 Re-run the installer any time to update `mtplx-assist`; your data stays.
 
+### A Windows PC as your home base
+
+The same home base runs on Windows 10 or 11. Download `mtplx-homebase-install.ps1` from the
+same release, open PowerShell (no need for "Run as administrator") and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\mtplx-homebase-install.ps1
+```
+
+It asks the same questions as the Mac version, and takes `-Public`, `-Private`, `-NoServe`,
+`-Yes`, `-Port N` and `-Uninstall`. What is different on Windows:
+
+- **Python.** Windows has no Python of its own, so the installer installs Python 3.12 for
+  your account (with winget, or from python.org) if it finds no Python 3.9 or later.
+- **Starting it.** A Task Scheduler task in your account, "MTPLX home base", starts it when
+  you log in and keeps it running, with no window. If a work or school policy forbids
+  new tasks, it uses your Startup folder instead.
+- **After a restart** it starts once you log in, as on a Mac. Windows Update restarts PCs on
+  its own: Settings → Accounts → Sign-in options → "Use my sign-in info to automatically
+  finish setting up after an update" logs you in after those.
+- **Power.** The installer checks that the PC never sleeps while plugged in; if it does,
+  set Settings → System → Power → Screen and sleep → "When plugged in, put my device to
+  sleep after" to Never, or run `powercfg /change standby-timeout-ac 0`. To start again
+  after a power cut, look for "Restore on AC power loss" in the PC's BIOS/UEFI settings.
+- **Privacy.** `%USERPROFILE%\.mtplx` is limited to your account. Turn on Device encryption
+  or BitLocker, the Windows version of FileVault; the installer says whether it is on.
+- **Its log** is `%USERPROFILE%\.mtplx\logs\homebase.log`.
+- **Schedules only in the home base.** There is no `--laptop` level on Windows.
+
 ### Without Tailscale on your phone (public home base)
 
-`./mtplx-homebase-install.sh --public` also puts the home base on the internet (Tailscale
+`./mtplx-homebase-install.sh --public` (Windows: `-Public`) also puts the home base on the internet (Tailscale
 Funnel), at the same address, so your phone and other devices reach it without Tailscale.
 `--private` makes it tailnet-only again. What protects it then:
 
 - It opens only with a code made from your key. That code is not the hash of your key the
   shared host stores, so even someone who could read the host's key list can't open it.
 - 10 wrong keys from one device in 10 minutes lock that device out for 15 minutes.
-- The connection is encrypted all the way to your Mac; Tailscale can't read it.
+- The connection is encrypted all the way to your home base; Tailscale can't read it.
 
 The risk: anyone who gets your key (for example from a browser where you ticked "Remember
 me") can read your memory and chats. On your tailnet only, they would also need one of your
@@ -223,8 +253,8 @@ stream word by word, as before. A reply being written on your laptop can be foll
 on your phone. If the home base is off, chats still work; memory and syncing pause until
 it is back.
 
-To remove it: `./mtplx-homebase-install.sh --uninstall`. This:
-- stops the home base and its schedule jobs;
+To remove it: `./mtplx-homebase-install.sh --uninstall` (Windows: `-Uninstall`). This:
+- stops the home base and its schedule jobs (on Windows, its Task Scheduler task);
 - removes `mtplx-assist`, `~/.mtplx/pylib` and the copy of your key;
 - turns off the `tailscale serve` setting it added (and Funnel, if it was on).
 
@@ -241,27 +271,48 @@ Your memory, chats and schedules stay in `~/.mtplx`.
 | Your key | checks it on every request | needs it to run schedules; your devices open the home base with a code made from the key, never the key itself |
 | Who can reach it | everyone with a key | your own Tailscale devices, with your key; with `--public`, anyone on the internet who has your key |
 
-A home base is only as safe as its Mac: turn on FileVault and keep the Mac account to yourself.
+A home base is only as safe as its computer: turn on FileVault (Mac) or Device encryption /
+BitLocker (Windows), and keep that account to yourself.
 
 ## Windows
 
 The client installer adds the memory plugin on Windows too: `/memory on` in OpenCode, and
-`/memory home <address>` to use a home base. The home base itself, and schedules, need a
-Mac for now.
+`/memory home <address>` to use a home base. A Windows PC can be the home base itself:
+see "A Windows PC as your home base" above.
 
 ## For maintainers
 
 - `plugins/mtplx-memory/index.js` is the OpenCode plugin. The client installers (`.sh`
   and `.ps1`) carry a copy of it.
-- `mtplx-assist.py` is the schedules runner and the home base server (system Python 3.9,
+- `mtplx-assist.py` is the schedules runner and the home base server (Python 3.9 or later,
   standard library, except for notifications: `cryptography` from `~/.mtplx/pylib`, or
-  `MTPLX_PYLIB`). Only `mtplx-homebase-install.sh` carries a copy of it, so people who just
-  use the host never get it.
+  `MTPLX_PYLIB`). Only the home base installers (`mtplx-homebase-install.sh` and `.ps1`)
+  carry a copy of it, so people who just use the host never get it. The `.ps1` keeps its
+  UTF-8 BOM (Windows PowerShell 5.1 reads a file without one in the old code page).
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 122 offline checks: a fake host, a fake push
-  service, a temporary `~/.mtplx`, and the real home base server on a spare port. Without
-  the `cryptography` package (set `MTPLX_PYLIB` to a folder that has it), it skips the
-  notification checks and runs 104.
+- `python3 mtplx-assist.py selftest` runs 130 offline checks: a fake host, a fake push
+  service, a temporary `~/.mtplx`, the real home base server on a spare port, and the
+  Windows-only rules that are plain functions. Without the `cryptography` package (set
+  `MTPLX_PYLIB` to a folder that has it), it skips the notification checks and runs 112.
+- Windows code in `mtplx-assist.py` (search `WINDOWS`): file locks with `msvcrt.locking`
+  instead of `flock`; data files read with `FILE_SHARE_DELETE` (`read_text`) and saved with
+  a POSIX-semantics rename (`win_rename_over`), so a save never waits for readers, with
+  `os.replace` retried as the fallback (without this, busy readers starved saves); the Task
+  Scheduler task (`win_task_xml`: logon trigger and principal both name the person's own
+  SID, which Windows allows without admin rights) or a Startup-folder `.cmd` if that is
+  refused; `homebase.pid` so an update can stop a copy that Task Scheduler did not start;
+  the log in `logs/homebase.log` (`pythonw.exe` has no console); the port held with
+  `SO_EXCLUSIVEADDRUSE` and retried while busy; the IANA time zone from Windows' ICU;
+  note names and agent file paths that Windows would read as devices, drives or streams
+  refused. `home tailscale <tailscale.exe> <port>` gives the `.ps1` Tailscale's serve
+  state as JSON, with the Mac installer's rules.
+- Tested on 2026-12-10 on GitHub's Windows Server 2025 machines (`windows-latest`), with
+  Windows PowerShell 5.1 and Python 3.9, 3.12 and 3.13: the selftest; locks and saves under
+  contention; time zones; a full install, an update with schedules and an uninstall; and a
+  standard (non-admin) account registering its own logon task. The test workflow lived on a
+  temporary branch (`wintest-homebase`), not on `main`. Not tested there: Tailscale serve and
+  Funnel (the `home tailscale` rules are the Mac installer's, checked on a Mac), a reboot and
+  logon, and Windows 10.
 - A schedule's `chat` names the chat its results go to ("" means a new chat each run;
   `PUT /api/schedules/<id>` changes it). The home base adds the task (marked `sched`) and
   the result to the end of that chat and lists their ids in the chat's `schedIds`. Chats
