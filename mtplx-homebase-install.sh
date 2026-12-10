@@ -51,7 +51,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-10-0058"
+HOMEBASE_INSTALLER_VERSION="2026-12-10-0105"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC=""
 usage() { sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; }
