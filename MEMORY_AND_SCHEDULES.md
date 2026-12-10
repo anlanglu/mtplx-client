@@ -99,7 +99,9 @@ plain chat reply.
 
 Scheduled tasks run in the host's background queue, so they never make a live chat wait.
 Without a home base, launchd runs them while your Mac is awake (one missed while it slept
-runs when it wakes), and macOS shows a notification when the result is ready.
+runs when it wakes), and macOS shows a notification when the result is ready. A home base
+can notify your phone and other devices instead (see "Notifications when a schedule
+finishes" below).
 
 ## Home base (an always-on Mac)
 
@@ -154,6 +156,30 @@ With a home base, your memory, chat history and schedules live on it. Schedules 
 at any hour, and each result shows up in the chat page as a chat. You can add schedules
 from the chat page too (Settings → Schedules).
 
+### Notifications when a schedule finishes
+
+A home base can notify your phone or computer when a schedule finishes, even with the chat
+page closed. Tap the notification and the chat page opens that result.
+
+1. **iPhone or iPad only:** open the chat page in Safari, tap Share → **Add to Home Screen**,
+   then open the chat from that new icon. Apple allows notifications only there. That copy
+   has its own storage, so sign in and connect your home base again in it.
+2. In the chat page: Settings → **Home base** → tick **Notify this device when a schedule
+   finishes**, and allow notifications when the browser asks.
+3. **Send a test notification** checks it.
+
+Do this on each device you want notified. Settings lists the other devices that get them, with
+a button to remove each one. Signing out turns them off on that device.
+
+What a notification shows: the schedule's name and whether it worked ("⏰ Card statements ·
+Done. Tap to read the result."), never the result itself. It goes through your browser's push
+service (Apple, Google or Mozilla). The home base encrypts it for your device, so that service
+can't read it.
+
+The home base installer adds what this needs: Python's `cryptography` package, from PyPI,
+in `~/.mtplx/pylib`. A home base set up before 2026-12-10 needs the installer run again. If
+the download fails, notifications stay off; everything else works.
+
 Live chats never pass through the home base: they go straight to the shared host and
 stream word by word, as before. A reply being written on your laptop can be followed live
 on your phone. If the home base is off, chats still work; memory and syncing pause until
@@ -161,7 +187,7 @@ it is back.
 
 To remove it: `./mtplx-homebase-install.sh --uninstall`. This:
 - stops the home base and its schedule jobs;
-- removes `mtplx-assist` and the copy of your key;
+- removes `mtplx-assist`, `~/.mtplx/pylib` and the copy of your key;
 - turns off the `tailscale serve` setting it added (and Funnel, if it was on).
 
 Your memory, chats and schedules stay in `~/.mtplx`.
@@ -173,6 +199,7 @@ Your memory, chats and schedules stay in `~/.mtplx`.
 | Your memory | only inside a chat request, like anything you type; never stored | stored |
 | Your chats | never stored (a reply being written is kept, locked to your key, until it reaches you) | stored |
 | Your schedules | each run is one background request under your key | stored, and it runs them |
+| Notifications | not involved | sends them through your browser's push service, encrypted for your device; they hold a schedule's name and whether it worked |
 | Your key | checks it on every request | needs it to run schedules; your devices open the home base with a code made from the key, never the key itself |
 | Who can reach it | everyone with a key | your own Tailscale devices, with your key; with `--public`, anyone on the internet who has your key |
 
@@ -188,12 +215,20 @@ Mac for now.
 
 - `plugins/mtplx-memory/index.js` is the OpenCode plugin. The client installers (`.sh`
   and `.ps1`) carry a copy of it.
-- `mtplx-assist.py` is the schedules runner and the home base server (stdlib only,
-  system Python 3.9). Only `mtplx-homebase-install.sh` carries a copy of it, so people
-  who just use the host never get it.
+- `mtplx-assist.py` is the schedules runner and the home base server (system Python 3.9,
+  standard library, except for notifications: `cryptography` from `~/.mtplx/pylib`, or
+  `MTPLX_PYLIB`). Only `mtplx-homebase-install.sh` carries a copy of it, so people who just
+  use the host never get it.
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 81 offline checks: a fake host, a temporary
-  `~/.mtplx`, and the real home base server on a spare port.
+- `python3 mtplx-assist.py selftest` runs 109 offline checks: a fake host, a fake push
+  service, a temporary `~/.mtplx`, and the real home base server on a spare port. Without
+  the `cryptography` package (set `MTPLX_PYLIB` to a folder that has it), it skips the
+  notification checks and runs 91.
+- Notifications are Web Push: RFC 8291 encryption (checked against the RFC's own example)
+  and VAPID (RFC 8292). The signing key is `~/.mtplx/vapid.json` (600) and devices are in
+  `~/.mtplx/push.json`; the home base sends only to Apple's, Google's, Mozilla's and
+  Microsoft's push services. A device its browser dropped (404/410) is forgotten. The chat
+  page side is `timeshare-website/chat.js` (search "notifications") and `chat-sw.js`.
 - Test the home base installer without touching launchd or Tailscale:
   `HOME=<scratch> MTPLX_NO_LAUNCHD=1 ./mtplx-homebase-install.sh --no-serve`.
 - Devices open the home base with `SHA-256("mtplx-home:" + key)` (`home_token` in

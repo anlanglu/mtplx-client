@@ -119,8 +119,9 @@ and lasting facts it learns on its own, and tells you in one line each time it s
 client installer adds only this plugin, and it does nothing until you turn it on.
 
 An always-on Mac of yours can also be a **home base** that keeps your memory, chats and
-schedules for all your devices. It has a separate installer, `mtplx-homebase-install.sh`,
-that you run on that one Mac only. None of this is stored on the shared host. How to:
+schedules for all your devices, and can notify your phone when a schedule finishes. It has a
+separate installer, `mtplx-homebase-install.sh`, that you run on that one Mac only. None of
+this is stored on the shared host. How to:
 [MEMORY_AND_SCHEDULES.md](MEMORY_AND_SCHEDULES.md).
 
 ## Prerequisites

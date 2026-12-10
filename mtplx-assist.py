@@ -43,8 +43,11 @@ so it never makes a live chat wait.
 Your key comes from the OpenCode config the MTPLX client installer wrote, or from
 ~/.mtplx/homebase.key (mode 600; the home base installer asks for it). The home base itself
 is opened with a SHA-256 hash of your key, so the key is never sent anywhere but the
-shared host. Stdlib only; runs on the system Python 3.9.
+shared host. Runs on the system Python 3.9 with the standard library, except notifications
+to your phone or computer when a schedule finishes (Web Push): they need Python's
+`cryptography` package, which the home base installer puts in ~/.mtplx/pylib.
 """
+import base64
 import calendar
 import datetime as dt
 import fcntl
@@ -69,7 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
-VERSION = "2026-12-09"
+VERSION = "2026-12-10"
 HOME = Path(os.environ.get("MTPLX_HOME") or (Path.home() / ".mtplx"))
 OPENCODE_CONFIG = Path(os.environ.get("MTPLX_OPENCODE_CONFIG")
                        or (Path.home() / ".config" / "opencode" / "opencode.jsonc"))
@@ -83,6 +86,7 @@ STATE = HOME / "client-state.json"
 HB_CONF = HOME / "homebase.json"
 HB_KEY = HOME / "homebase.key"
 LOGS = HOME / "logs"
+PYLIB = Path(os.environ.get("MTPLX_PYLIB") or (HOME / "pylib"))    # `cryptography`, for notifications
 PROFILE_MAX, NOTE_MAX, FACT_MAX = 1600, 4000, 500
 CHAT_MAX = 25 * 1024 * 1024
 DEFAULT_PORT = 8765
@@ -790,6 +794,216 @@ def notify(title: str, text: str) -> None:
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+# ---------------------------------------------------------------------- phone notifications (home base)
+#
+# Web Push, the standard way a web page notifies a phone or computer while it is closed. A device
+# turns it on in the chat page (Settings → Home base); the browser then gives the home base an
+# address at its push service (Apple, Google or Mozilla) and two keys. When a schedule finishes,
+# the home base encrypts a short message with those keys (RFC 8291) and signs the request with
+# its own key (VAPID, RFC 8292). The push service only passes the message on and cannot read it.
+# The message holds the schedule's name and whether it worked, never the result itself.
+
+PUSH_SUBS = HOME / "push.json"
+VAPID_FILE = HOME / "vapid.json"
+VAPID_SUB = "https://luckysourdough.com"         # the contact address push services ask for
+PUSH_HOSTS = (".push.apple.com", "fcm.googleapis.com", ".push.services.mozilla.com", ".notify.windows.com")
+PUSH_ALLOW_LOCAL = False                          # the selftest's fake push service only
+PUSH_MAX = 20                                     # devices per home base
+_push_lib = {}
+
+
+def b64u(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+
+def unb64u(s: str) -> bytes:
+    s = str(s or "").strip()
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def push_lib() -> dict:
+    """Python's `cryptography` package, which notifications need (elliptic curves and AES-GCM are
+    not in the standard library). The home base installer puts it in ~/.mtplx/pylib."""
+    if _push_lib:
+        return _push_lib
+    if PYLIB.is_dir() and str(PYLIB) not in sys.path:
+        sys.path.insert(0, str(PYLIB))             # as the installer's check does (PYTHONPATH)
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError:
+        raise Fail("notifications need the home base's latest update: run mtplx-homebase-install.sh on it again")
+    _push_lib.update(ec=ec, hashes=hashes, AESGCM=AESGCM, dss=decode_dss_signature,
+                     point=lambda key: key.public_bytes(serialization.Encoding.X962,
+                                                        serialization.PublicFormat.UncompressedPoint))
+    return _push_lib
+
+
+def vapid_key():
+    """The home base's signing key for push services, made once. Returns (private key, public key as
+    base64url). The page subscribes with the public one, so a new key means devices turn it on again."""
+    c = push_lib()
+    with Locked(VAPID_FILE):
+        v = read_json(VAPID_FILE, None)
+        if isinstance(v, dict) and v.get("d"):
+            priv = c["ec"].derive_private_key(int.from_bytes(unb64u(v["d"]), "big"), c["ec"].SECP256R1())
+        else:
+            priv = c["ec"].generate_private_key(c["ec"].SECP256R1())
+            d = priv.private_numbers().private_value.to_bytes(32, "big")
+            atomic_write(VAPID_FILE, json.dumps({"d": b64u(d), "created": now()}) + "\n")
+    return priv, b64u(c["point"](priv.public_key()))
+
+
+def push_encrypt(p256dh: str, auth: str, plain: bytes, salt: bytes = b"", server=None) -> bytes:
+    """RFC 8291 (aes128gcm, one record). `salt` and `server` are only given by the selftest."""
+    c = push_lib()
+    ua = unb64u(p256dh)
+    secret = unb64u(auth)
+    if len(ua) != 65 or ua[0] != 4 or len(secret) < 16:
+        raise Fail("bad subscription keys")
+    peer = c["ec"].EllipticCurvePublicKey.from_encoded_point(c["ec"].SECP256R1(), ua)
+    server = server or c["ec"].generate_private_key(c["ec"].SECP256R1())
+    as_pub = c["point"](server.public_key())
+    shared = server.exchange(c["ec"].ECDH(), peer)
+
+    def mac(key, msg):
+        return hmac.new(key, msg, hashlib.sha256).digest()
+    ikm = mac(mac(secret, shared), b"WebPush: info\x00" + ua + as_pub + b"\x01")
+    salt = salt or os.urandom(16)
+    prk = mac(salt, ikm)
+    cek = mac(prk, b"Content-Encoding: aes128gcm\x00\x01")[:16]
+    nonce = mac(prk, b"Content-Encoding: nonce\x00\x01")[:12]
+    body = c["AESGCM"](cek).encrypt(nonce, plain + b"\x02", None)
+    return salt + (4096).to_bytes(4, "big") + bytes([len(as_pub)]) + as_pub + body
+
+
+def vapid_auth(endpoint: str) -> str:
+    """The Authorization header for one push: an ES256 JWT for the push service's origin."""
+    c = push_lib()
+    priv, pub = vapid_key()
+    u = urllib.parse.urlsplit(endpoint)
+    enc = lambda o: b64u(json.dumps(o, separators=(",", ":")).encode("utf-8"))
+    signed = enc({"typ": "JWT", "alg": "ES256"}) + "." + enc(
+        {"aud": "%s://%s" % (u.scheme, u.netloc), "exp": int(now()) + 12 * 3600, "sub": VAPID_SUB})
+    r, s = c["dss"](priv.sign(signed.encode("ascii"), c["ec"].ECDSA(c["hashes"].SHA256())))
+    return "vapid t=%s.%s, k=%s" % (signed, b64u(r.to_bytes(32, "big") + s.to_bytes(32, "big")), pub)
+
+
+def push_endpoint_ok(url: str) -> bool:
+    u = urllib.parse.urlsplit(str(url or ""))
+    host = (u.hostname or "").lower()
+    if PUSH_ALLOW_LOCAL and u.scheme == "http" and host == "127.0.0.1":
+        return True
+    return u.scheme == "https" and any(host == h.lstrip(".") or host.endswith(h) for h in PUSH_HOSTS)
+
+
+def push_id(endpoint: str) -> str:
+    return hashlib.sha256(endpoint.encode("utf-8")).hexdigest()[:16]
+
+
+def push_list() -> list:
+    v = read_json(PUSH_SUBS, {})
+    return [s for s in (v.get("subs") if isinstance(v, dict) else None) or [] if isinstance(s, dict)]
+
+
+def push_save(subs: list) -> None:
+    atomic_write(PUSH_SUBS, json.dumps({"subs": subs}, ensure_ascii=False, indent=1) + "\n")
+
+
+def push_add(sub: dict, label: str = "", lang: str = "en") -> dict:
+    sub = sub if isinstance(sub, dict) else {}
+    keys = sub.get("keys") if isinstance(sub.get("keys"), dict) else {}
+    endpoint, p256dh, auth = str(sub.get("endpoint") or ""), str(keys.get("p256dh") or ""), str(keys.get("auth") or "")
+    if len(endpoint) > 2000 or not push_endpoint_ok(endpoint):
+        raise Fail("this browser's push service is not one the home base knows")
+    try:
+        ok = len(unb64u(p256dh)) == 65 and len(unb64u(auth)) >= 16
+    except ValueError:
+        ok = False
+    if not ok:
+        raise Fail("bad subscription keys")
+    pid = push_id(endpoint)
+    with Locked(PUSH_SUBS):
+        subs = [s for s in push_list() if s.get("id") != pid]
+        old = next((s for s in push_list() if s.get("id") == pid), {})
+        subs.append({"id": pid, "endpoint": endpoint, "keys": {"p256dh": p256dh, "auth": auth},
+                     "label": re.sub(r"[\x00-\x1f]", "", str(label or ""))[:60] or "a device",
+                     "lang": "zh" if lang == "zh" else "en", "added": old.get("added") or now(), "seen": now()})
+        subs = subs[-PUSH_MAX:]
+        push_save(subs)
+    return {"ok": True, "id": pid}
+
+
+def push_remove(pid: str) -> bool:
+    with Locked(PUSH_SUBS):
+        subs = push_list()
+        keep = [s for s in subs if s.get("id") != pid]
+        if len(keep) != len(subs):
+            push_save(keep)
+        return len(keep) != len(subs)
+
+
+def push_send(sub: dict, msg: dict, ttl: int = 86400) -> int:
+    """One push. Returns the push service's HTTP status (201 means it took it), or 0 if unreachable."""
+    if not push_endpoint_ok(sub.get("endpoint")):
+        return 0
+    body = push_encrypt(sub["keys"]["p256dh"], sub["keys"]["auth"], json.dumps(msg, ensure_ascii=False).encode("utf-8"))
+    req = urllib.request.Request(sub["endpoint"], data=body, method="POST", headers={
+        "Authorization": vapid_auth(sub["endpoint"]), "Content-Encoding": "aes128gcm",
+        "Content-Type": "application/octet-stream", "TTL": str(ttl), "Urgency": "normal",
+        "User-Agent": "mtplx-home/" + VERSION})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except (OSError, ValueError):
+        return 0
+
+
+def push_to(subs: list, build) -> dict:
+    """Sends build(sub) to each device. A device whose browser dropped the subscription (404/410)
+    is forgotten; it can turn notifications on again. Other refusals are only logged."""
+    sent, gone, codes = 0, [], []
+    for s in subs:
+        try:
+            st = push_send(s, build(s))
+        except Fail as e:
+            log("notification not sent: %s" % e)
+            st = 0
+        codes.append(st)
+        if 200 <= st < 300:
+            sent += 1
+        elif st in (404, 410):
+            gone.append(s.get("id"))
+        else:
+            log("notification to %s failed (%s)" % (urllib.parse.urlsplit(s.get("endpoint", "")).hostname, st or "unreachable"))
+    for pid in gone:
+        push_remove(pid)
+    return {"sent": sent, "gone": len(gone), "codes": codes}
+
+
+def push_schedule_done(s: dict, status: str, error: str, chat_id: str) -> None:
+    subs = push_list()
+    if not subs:
+        return
+
+    def build(sub):
+        zh = sub.get("lang") == "zh"
+        if status == "done":
+            body = "已完成，点开查看结果。" if zh else "Done. Tap to read the result."
+        else:
+            body = ("失败：" if zh else "Failed: ") + (error or "?")[:160]
+        return {"title": ("⏰ " + s["name"])[:80], "body": body, "tag": "sched-" + s["id"],
+                "url": "/chat.html#chat=" + chat_id}
+    try:
+        push_to(subs, build)
+    except Exception as e:                  # a notification must never break the run
+        log("notifications: %s" % e)
+
+
 def run_schedule(sid: str) -> dict:
     s = next((x for x in load_schedules() if x["id"] == sid), None)
     if not s:
@@ -824,7 +1038,8 @@ def run_schedule(sid: str) -> dict:
         text += "\n## Files\n\n" + "\n".join("- %s" % f["path"] for f in r["files"]) + "\n"
     atomic_write(out_dir / "result.md", text)
     if home:
-        save_result_chat(s, r, status, error, model, started, ended)
+        cid = save_result_chat(s, r, status, error, model, started, ended)
+        push_schedule_done(s, status, error, cid)
     else:
         notify("MTPLX: %s" % s["name"], "Ready: " + str(out_dir / "result.md") if status == "done"
                else "Failed: " + error)
@@ -837,8 +1052,9 @@ def fmt_dur(s: float) -> str:
     return "%ds" % s if s < 60 else "%dm %ds" % (s // 60, s % 60)
 
 
-def save_result_chat(s: dict, r: dict, status: str, error: str, model: str, started: float, ended: float) -> None:
-    """A finished scheduled task becomes a chat on the home base, so every device sees it."""
+def save_result_chat(s: dict, r: dict, status: str, error: str, model: str, started: float, ended: float) -> str:
+    """A finished scheduled task becomes a chat on the home base, so every device sees it.
+    Returns the chat's id."""
     ms = lambda t: int(t * 1000)
     reply = {"id": uuid.uuid4().hex, "role": "assistant", "content": r["answer"], "reasoning": "",
              "status": "done" if status == "done" else "error", "kind": r["kind"], "model": model,
@@ -854,6 +1070,7 @@ def save_result_chat(s: dict, r: dict, status: str, error: str, model: str, star
             "scheduled": {"id": s["id"], "name": s["name"], "when": s["when"]},
             "messages": [{"id": uuid.uuid4().hex, "role": "user", "content": s["task"], "images": []}, reply]}
     chat_put(conv["id"], conv)
+    return conv["id"]
 
 
 # ---------------------------------------------------------------------- chats (home base)
@@ -1106,7 +1323,7 @@ def make_handler(home: Home):
         def api(self, method: str, p: list, q: dict) -> None:
             if p == ["info"] and method == "GET":
                 return self.send(200, {"app": "mtplx-home", "version": VERSION,
-                                       "features": ["memory", "chats", "schedules"],
+                                       "features": ["memory", "chats", "schedules", "push"],
                                        "limits": {"profile": PROFILE_MAX, "note": NOTE_MAX}})
             if p[:1] == ["memory"]:
                 return self.memory(method, p[1:], q)
@@ -1114,6 +1331,33 @@ def make_handler(home: Home):
                 return self.chats(method, p[1:])
             if p[:1] == ["schedules"]:
                 return self.schedules(method, p[1:])
+            if p[:1] == ["push"]:
+                return self.push(method, p[1:])
+            return self.send(404, {"error": "not found"})
+
+        def push(self, method: str, p: list) -> None:
+            if p == [] and method == "GET":
+                try:
+                    _, key = vapid_key()
+                except Fail as e:
+                    return self.send(200, {"ok": False, "error": str(e), "key": "", "devices": []})
+                return self.send(200, {"ok": True, "key": key, "devices": [
+                    {"id": s["id"], "label": s.get("label", ""), "added": s.get("added", 0)} for s in push_list()]})
+            if p == ["subscribe"] and method == "POST":
+                b = self.body()
+                push_lib()
+                return self.send(200, push_add(b.get("subscription"), b.get("label", ""), b.get("lang", "en")))
+            if p == ["test"] and method == "POST":
+                pid = str(self.body().get("id") or "")
+                sub = next((s for s in push_list() if s.get("id") == pid), None)
+                if not sub:
+                    return self.send(404, {"error": "this device is not getting notifications"})
+                zh = sub.get("lang") == "zh"
+                r = push_to([sub], lambda s: {"title": "Lucky & Sourdough", "tag": "test", "url": "/chat.html",
+                                              "body": "这台设备可以收到通知了。" if zh else "Notifications work on this device."})
+                return self.send(200, {"ok": r["sent"] == 1, "status": r["codes"][0], "gone": r["gone"] == 1})
+            if len(p) == 1 and method == "DELETE":
+                return self.send(200, {"ok": push_remove(p[0])})
             return self.send(404, {"error": "not found"})
 
         def memory(self, method: str, p: list, q: dict) -> None:
@@ -1446,11 +1690,13 @@ def main(argv: list) -> int:
 def selftest() -> int:
     """Offline: a fake host, a temp ~/.mtplx and the real home base server on a spare port."""
     global HOME, MEM, NOTES, PROFILE, CHATS, SCHEDULES, RESULTS, STATE, HB_CONF, HB_KEY, LOGS
+    global PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL
     tmp = Path(tempfile.mkdtemp(prefix="mtplx-assist-test-"))
     HOME, MEM = tmp, tmp / "memory"
     NOTES, PROFILE, CHATS = MEM / "notes", MEM / "profile.md", tmp / "chats"
     SCHEDULES, RESULTS, STATE = tmp / "schedules.json", tmp / "schedules" / "results", tmp / "client-state.json"
     HB_CONF, HB_KEY, LOGS = tmp / "homebase.json", tmp / "homebase.key", tmp / "logs"
+    PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL = tmp / "push.json", tmp / "vapid.json", True
     os.environ["MTPLX_NO_LAUNCHD"] = "1"
     passed = [0]
 
@@ -1740,6 +1986,122 @@ def selftest() -> int:
         ok(len(seen["jobs"]) == before + 1, "a missed run happens once")
         st, v = http("GET", hb + "/api/schedules", H)
         ok(st == 200 and all(x["next"] > now() for x in v["schedules"] if x["id"] == s2["id"]), "next run listed")
+
+        # --- phone notifications (need `cryptography`: the installer puts it in ~/.mtplx/pylib)
+        try:
+            c = push_lib()
+        except Fail:
+            c = None
+        if not c:
+            st, v = http("GET", hb + "/api/push", H)
+            ok(st == 200 and not v["ok"] and "mtplx-homebase-install.sh" in v["error"],
+               "no cryptography package: the page is told to run the installer again")
+            st, v = http("POST", hb + "/api/push/subscribe", H, {"subscription": {}})
+            ok(st == 400, "no cryptography package: subscribing is refused")
+            print("selftest: notification checks skipped (no cryptography package; set MTPLX_PYLIB)")
+        else:
+            ec, mac = c["ec"], lambda k, m: hmac.new(k, m, hashlib.sha256).digest()
+            # RFC 8291 section 5: the exact message for its keys, salt and text
+            as_priv = ec.derive_private_key(int.from_bytes(unb64u("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"),
+                                                           "big"), ec.SECP256R1())
+            body = push_encrypt("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNt"
+                                "oIAiw4", "BTBZMqHH6r4Tts7J_aSIgg", b"When I grow up, I want to be a watermelon",
+                                salt=unb64u("DGv6ra1nlYgDCS1FRnbzlw"), server=as_priv)
+            ok(b64u(body) == "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmY"
+                             "WAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexS"
+                             "gSxsj_Qulcy4a-fN", "encryption matches the RFC 8291 example")
+
+            # a device: its own key pair and auth secret, like a browser makes
+            ua = ec.generate_private_key(ec.SECP256R1())
+            ua_pub, ua_auth = c["point"](ua.public_key()), os.urandom(16)
+
+            def open_push(data: bytes) -> dict:
+                salt, n = data[:16], data[20]
+                as_pub, ct = data[21:21 + n], data[21 + n:]
+                shared = ua.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), as_pub))
+                prk = mac(salt, mac(mac(ua_auth, shared), b"WebPush: info\x00" + ua_pub + as_pub + b"\x01"))
+                plain = c["AESGCM"](mac(prk, b"Content-Encoding: aes128gcm\x00\x01")[:16]).decrypt(
+                    mac(prk, b"Content-Encoding: nonce\x00\x01")[:12], ct, None)
+                return json.loads(plain.rstrip(b"\x00")[:-1])
+
+            got = []
+
+            class PushSvc(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, *a):
+                    pass
+
+                def do_POST(self):
+                    data = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    got.append({"path": self.path, "headers": self.headers, "data": data})   # any letter case
+                    self.send_response(410 if self.path == "/push/gone" else 201)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+            psvc = ThreadingHTTPServer(("127.0.0.1", 0), PushSvc)
+            threading.Thread(target=psvc.serve_forever, daemon=True).start()
+            pbase = "http://127.0.0.1:%d" % psvc.server_address[1]
+            sub = {"endpoint": pbase + "/push/ok", "keys": {"p256dh": b64u(ua_pub), "auth": b64u(ua_auth)}}
+
+            st, v = http("GET", hb + "/api/push", H)
+            ok(st == 200 and v["ok"] and len(unb64u(v["key"])) == 65 and v["devices"] == [], "push key, no devices")
+            ok(read_json(VAPID_FILE, {}).get("d") and VAPID_FILE.stat().st_mode & 0o077 == 0,
+               "the signing key is saved, readable by this account only")
+            st, v = http("POST", hb + "/api/push/subscribe", H, {"subscription": sub, "label": "iPhone", "lang": "en"})
+            ok(st == 200 and v["id"] == push_id(sub["endpoint"]), "a device turns notifications on")
+            pid = v["id"]
+            http("POST", hb + "/api/push/subscribe", H, {"subscription": sub, "label": "iPhone", "lang": "en"})
+            ok(len(push_list()) == 1, "the same device twice is kept once")
+            for bad in ({"endpoint": "https://evil.example/x", "keys": sub["keys"]},
+                        {"endpoint": "http://127.0.0.1:1/x", "keys": {"p256dh": "AAAA", "auth": b64u(ua_auth)}}):
+                ok(http("POST", hb + "/api/push/subscribe", H, {"subscription": bad})[0] == 400,
+                   "refused: unknown push service or bad keys")
+            ok(push_endpoint_ok("https://web.push.apple.com/abc") and push_endpoint_ok("https://fcm.googleapis.com/x")
+               and not push_endpoint_ok("https://fcm.googleapis.com.evil.example/x")
+               and not push_endpoint_ok("http://web.push.apple.com/x"), "only the known push services, over https")
+
+            st, v = http("POST", hb + "/api/push/test", H, {"id": pid})
+            ok(st == 200 and v["ok"] and v["status"] == 201, "test notification accepted")
+            g = got[-1]
+            ok(g["headers"].get("Content-Encoding") == "aes128gcm" and int(g["headers"].get("TTL")) > 0,
+               "sent encrypted, with a TTL")
+            auth = g["headers"].get("Authorization", "")
+            m = re.match(r"vapid t=([^.]+)\.([^.]+)\.([^,]+), k=(\S+)$", auth)
+            ok(m and m.group(4) == http("GET", hb + "/api/push", H)[1]["key"], "VAPID header names the home base's key")
+            claims = json.loads(unb64u(m.group(2)))
+            ok(claims["aud"] == pbase and claims["exp"] > now() and claims["sub"].startswith("https://"),
+               "VAPID claims: the push service, an expiry, a contact")
+            sig = unb64u(m.group(3))
+            from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+            from cryptography.exceptions import InvalidSignature
+            pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), unb64u(m.group(4)))
+            try:
+                pub.verify(encode_dss_signature(int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")),
+                           (m.group(1) + "." + m.group(2)).encode(), ec.ECDSA(c["hashes"].SHA256()))
+                ok(len(sig) == 64, "VAPID signature verifies")
+            except InvalidSignature:
+                ok(False, "VAPID signature verifies")
+            ok(open_push(g["data"])["body"] == "Notifications work on this device.", "the device can read it")
+
+            gone = dict(sub, endpoint=pbase + "/push/gone")
+            http("POST", hb + "/api/push/subscribe", H, {"subscription": gone, "label": "old phone", "lang": "zh"})
+            ok(len(http("GET", hb + "/api/push", H)[1]["devices"]) == 2, "two devices")
+            n = len(got)
+            http("POST", hb + "/api/schedules/%s/run" % s2["id"], H)
+            for _ in range(100):
+                if len(got) >= n + 2:
+                    break
+                time.sleep(0.05)
+            msg = next(open_push(x["data"]) for x in got[n:] if x["path"] == "/push/ok")
+            cid = msg["url"].split("#chat=")[-1]
+            ok(msg["title"] == "⏰ Morning brief" and msg["body"].startswith("Done") and msg["tag"] == "sched-" + s2["id"],
+               "a finished schedule notifies: its name, that it is done")
+            ok(http("GET", hb + "/api/chats/" + cid, H)[0] == 200, "the notification opens the result's chat")
+            ok("the answer" not in json.dumps(msg), "the result itself is not in the notification")
+            ok([d["label"] for d in http("GET", hb + "/api/push", H)[1]["devices"]] == ["iPhone"],
+               "a device whose browser dropped it (410) is forgotten")
+            ok(http("DELETE", hb + "/api/push/" + pid, H)[1]["ok"] and not push_list(), "a device turns it off")
+            psvc.shutdown()
         print("selftest: %d checks passed" % passed[0])
         return 0
     finally:
