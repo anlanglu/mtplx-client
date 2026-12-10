@@ -154,8 +154,27 @@ me") can read your memory and chats. On your tailnet only, they would also need 
 devices. If your key leaks, ask the host admin for a new one and run the installer again.
 
 With a home base, your memory, chat history and schedules live on it. Schedules run there
-at any hour, and each result shows up in the chat page as a chat. You can add schedules
+at any hour, and each result shows up in the chat page. You can add schedules
 from the chat page too: ask for one in a chat, or use Settings → Home base.
+
+### Where results go
+
+Each schedule sends its results either to **a new chat each time** (named after the schedule)
+or to **one chat you pick**, such as your "Day trading" chat for daily option ideas. There, each
+run adds a folded "⏰ Daily option ideas · scheduled run" message with the task, followed by
+the result, so you can ask about it right there. The model sees those messages too, and knows
+the schedule ran them rather than you.
+
+- To change it: Settings → **Home base**, then **Results go to** under the schedule. The list
+  shows your pinned chats first, then recent ones.
+- A schedule you ask for in a chat sends its results to that chat, unless you ask for each
+  result in a chat of its own.
+- If you delete that chat, the next result makes a new chat, and the schedule goes back to
+  "a new chat each time".
+- If you are typing in that chat when a result arrives, nothing is lost: the result appears
+  after your messages.
+- A home base installed with version 2026-12-10-1010 or older needs the installer run
+  again for this. Until then, every result is a new chat and Settings shows no picker.
 
 ### Asking for a schedule in a chat
 
@@ -163,12 +182,13 @@ In the chat page, with a home base connected, ask in your own words: "every week
 hour after the market opens, give me option ideas", "stop the daily option ideas", "move it to
 6:45". The model sets it up and a line under its reply shows what happened, with Undo:
 
-    ⏰ Scheduled "Daily option ideas": weekdays 07:00, with tools · next Fri 7:00 AM   Undo
+    ⏰ Scheduled "Daily option ideas": weekdays 07:00, with tools · results come to this chat · next Fri 7:00 AM   Undo
 
 If you don't see that line, nothing was scheduled. Times are in the home base's time zone, and
 the model converts the times you give. Asking again with the same name replaces that schedule.
-There are no one-time runs ("tomorrow at 3pm"): schedules repeat. Each run sees your saved
-profile and the notes its task is about, not the chat it was made in.
+There are no one-time runs ("tomorrow at 3pm"): schedules repeat. Results come to the chat you
+asked in; say so if you want each one in a new chat. Each run sees your saved profile and the
+notes its task is about, but not the chat's earlier messages.
 
 Without a home base, the model is told it can't schedule anything, so it says so instead of
 pretending. The host's agent (Tools on) has no way to schedule anything either: only that line
@@ -238,10 +258,17 @@ Mac for now.
   `MTPLX_PYLIB`). Only `mtplx-homebase-install.sh` carries a copy of it, so people who just
   use the host never get it.
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 110 offline checks: a fake host, a fake push
+- `python3 mtplx-assist.py selftest` runs 122 offline checks: a fake host, a fake push
   service, a temporary `~/.mtplx`, and the real home base server on a spare port. Without
   the `cryptography` package (set `MTPLX_PYLIB` to a folder that has it), it skips the
-  notification checks and runs 92.
+  notification checks and runs 104.
+- A schedule's `chat` names the chat its results go to ("" means a new chat each run;
+  `PUT /api/schedules/<id>` changes it). The home base adds the task (marked `sched`) and
+  the result to the end of that chat and lists their ids in the chat's `schedIds`. Chats
+  are otherwise last-writer-wins by `updated`. A device saving a newer copy that has never
+  had those ids (it was busy in the chat) gets them merged back in, not dropped; the reply
+  says `"merged": true` and the page fetches the merged copy. A copy that had them and
+  removed them keeps them removed.
 - Notifications are Web Push: RFC 8291 encryption (checked against the RFC's own example)
   and VAPID (RFC 8292). The signing key is `~/.mtplx/vapid.json` (600) and devices are in
   `~/.mtplx/push.json`; the home base sends only to Apple's, Google's, Mozilla's and

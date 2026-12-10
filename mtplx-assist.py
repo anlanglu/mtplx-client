@@ -612,7 +612,16 @@ def remote_home() -> str:
     return u if re.match(r"^https?://[^\s/]+$", u) else ""
 
 
-def new_schedule(when: str, task: str, tools: bool = False, model: str = "", name: str = "") -> dict:
+def sched_chat_id(chat) -> str:
+    """The chat a schedule's results go to: "" means a new chat for each run."""
+    chat = str(chat or "").strip()
+    if chat and not CHAT_ID.match(chat):
+        raise Fail("bad chat id")
+    return chat
+
+
+def new_schedule(when: str, task: str, tools: bool = False, model: str = "", name: str = "",
+                 chat: str = "") -> dict:
     task = str(task or "").strip()
     if not task:
         raise Fail("give the task to run")
@@ -621,8 +630,8 @@ def new_schedule(when: str, task: str, tools: bool = False, model: str = "", nam
     w = parse_when(when)
     return {"id": uuid.uuid4().hex[:10], "name": (name or task.split("\n")[0])[:60].strip(),
             "when": describe_when(w), "spec": w, "task": task, "tools": bool(tools),
-            "model": model or "", "created": now(), "last_run": 0, "last_status": "",
-            "enabled": True}
+            "model": model or "", "chat": sched_chat_id(chat), "created": now(), "last_run": 0,
+            "last_status": "", "enabled": True}
 
 
 def launchd_plist(s: dict, script: Optional[str] = None) -> bytes:
@@ -1068,6 +1077,7 @@ def run_schedule(sid: str) -> dict:
         text += "\n## Files\n\n" + "\n".join("- %s" % f["path"] for f in r["files"]) + "\n"
     atomic_write(out_dir / "result.md", text)
     if home:
+        s = next((x for x in load_schedules() if x["id"] == sid), s)     # its chat may have changed meanwhile
         cid = save_result_chat(s, r, status, error, model, started, ended)
         push_schedule_done(s, status, error, cid)
     else:
@@ -1082,9 +1092,12 @@ def fmt_dur(s: float) -> str:
     return "%ds" % s if s < 60 else "%dm %ds" % (s // 60, s % 60)
 
 
+SCHED_IDS_MAX = 400
+
+
 def save_result_chat(s: dict, r: dict, status: str, error: str, model: str, started: float, ended: float) -> str:
-    """A finished scheduled task becomes a chat on the home base, so every device sees it.
-    Returns the chat's id."""
+    """A finished scheduled task goes into the chat the schedule names, or else becomes a new chat,
+    on the home base, so every device sees it. Returns the chat's id."""
     ms = lambda t: int(t * 1000)
     reply = {"id": uuid.uuid4().hex, "role": "assistant", "content": r["answer"], "reasoning": "",
              "status": "done" if status == "done" else "error", "kind": r["kind"], "model": model,
@@ -1094,11 +1107,29 @@ def save_result_chat(s: dict, r: dict, status: str, error: str, model: str, star
     if r["kind"] == "agent":
         reply["agent"] = {"id": r["task_id"], "files": r["files"], "tools": r["tools"],
                           "steps": r.get("steps", 0), "recent": []}
+    # the task is stored as the person's message, marked as a scheduled run (the page shows it so)
+    ask = {"id": uuid.uuid4().hex, "role": "user", "content": s["task"], "images": [],
+           "sched": {"id": s["id"], "name": s["name"], "when": s["when"], "at": ms(started)}}
+    cid = s.get("chat") or ""
+    if cid and CHAT_ID.match(cid):
+        with Locked(CHATS / "chats"):
+            cur = read_json(chat_path(cid), None)
+            if isinstance(cur, dict) and cid not in chats_deleted():
+                cur["messages"] = list(cur.get("messages") or []) + [ask, reply]
+                # ids a device must have seen before its copy may leave them out (see chat_put)
+                cur["schedIds"] = (list(cur.get("schedIds") or []) + [ask["id"], reply["id"]])[-SCHED_IDS_MAX:]
+                cur["updated"] = max(ms(ended), (cur.get("updated") or 0) + 1)
+                cur["active"] = cur["updated"]
+                atomic_write(chat_path(cid), json.dumps(cur, ensure_ascii=False))
+                return cid
+        # that chat was deleted: this run and later ones get a chat of their own again
+        log("schedule %s: its chat is gone; the result is a new chat" % s["id"])
+        update_schedule(s["id"], chat="")
     # the chat list already shows when it ran, so the title is just the schedule's name
     conv = {"id": "sched-" + uuid.uuid4().hex[:16], "title": ("⏰ " + s["name"])[:80],
             "model": model, "system": "", "created": ms(started), "updated": ms(ended),
             "scheduled": {"id": s["id"], "name": s["name"], "when": s["when"]},
-            "messages": [{"id": uuid.uuid4().hex, "role": "user", "content": s["task"], "images": []}, reply]}
+            "messages": [ask, reply]}
     chat_put(conv["id"], conv)
     return conv["id"]
 
@@ -1134,9 +1165,13 @@ def chat_get(cid: str) -> Optional[dict]:
 
 
 def chat_put(cid: str, conv: dict) -> dict:
-    """Last writer wins by `updated`; an older copy is refused so the device fetches the newer one."""
+    """Last writer wins by `updated`; an older copy is refused so the device fetches the newer one.
+    One exception: a scheduled result the home base added to this chat (listed in `schedIds`) that
+    the device's copy has never had, because the device was busy in the chat when it arrived. It is
+    kept, at the end, and the copy is marked newer ("merged") so the device fetches it."""
     if not CHAT_ID.match(cid) or not isinstance(conv, dict) or conv.get("id") != cid:
         raise Fail("bad chat")
+    merged = False
     with Locked(CHATS / "chats"):
         cur = read_json(chat_path(cid), None)
         if cur and (cur.get("updated") or 0) > (conv.get("updated") or 0):
@@ -1147,8 +1182,20 @@ def chat_put(cid: str, conv: dict) -> dict:
                 return {"ok": False, "deleted": gone[cid]}
             del gone[cid]
             atomic_write(CHATS / "deleted.json", json.dumps(gone))
+        if isinstance(cur, dict):
+            seen = set(x for x in conv.get("schedIds") or [] if isinstance(x, str))
+            unseen = [x for x in cur.get("schedIds") or [] if isinstance(x, str) and x not in seen]
+            if unseen:
+                msgs = [m for m in conv.get("messages") or [] if isinstance(m, dict)]
+                have = set(m.get("id") for m in msgs)
+                msgs += [m for m in cur.get("messages") or []
+                         if isinstance(m, dict) and m.get("id") in unseen and m.get("id") not in have]
+                conv = dict(conv, messages=msgs,
+                            schedIds=(list(conv.get("schedIds") or []) + unseen)[-SCHED_IDS_MAX:],
+                            updated=max(conv.get("updated") or 0, cur.get("updated") or 0) + 1)
+                merged = True
         atomic_write(chat_path(cid), json.dumps(conv, ensure_ascii=False))
-    return {"ok": True, "updated": conv.get("updated")}
+    return {"ok": True, "updated": conv.get("updated"), "merged": merged}
 
 
 def chat_delete(cid: str) -> None:
@@ -1353,7 +1400,7 @@ def make_handler(home: Home):
         def api(self, method: str, p: list, q: dict) -> None:
             if p == ["info"] and method == "GET":
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION,
-                                            "features": ["memory", "chats", "schedules", "push"],
+                                            "features": ["memory", "chats", "schedules", "push", "sched-chat"],
                                             "limits": {"profile": PROFILE_MAX, "note": NOTE_MAX}}, **local_tz()))
             if p[:1] == ["memory"]:
                 return self.memory(method, p[1:], q)
@@ -1441,8 +1488,13 @@ def make_handler(home: Home):
             if p == [] and method == "POST":
                 b = self.body()
                 s = add_schedule(new_schedule(b.get("when", ""), b.get("task", ""), bool(b.get("tools")),
-                                              b.get("model", ""), b.get("name", "")))
+                                              b.get("model", ""), b.get("name", ""), b.get("chat", "")))
                 return self.send(200, s)
+            if len(p) == 1 and method == "PUT":
+                # for now only where the results go: {"chat": "<chat id>"}, or "" for a new chat each run
+                b = self.body()
+                s = update_schedule(p[0], chat=sched_chat_id(b.get("chat") if isinstance(b, dict) else ""))
+                return self.send(200, s) if s else self.send(404, {"error": "no such schedule"})
             if len(p) == 1 and method == "DELETE":
                 return self.send(200, {"ok": remove_schedule(p[0])})
             if len(p) == 2 and p[1] == "run" and method == "POST":
@@ -2019,6 +2071,61 @@ def selftest() -> int:
         ok(len(seen["jobs"]) == before + 1, "a missed run happens once")
         st, v = http("GET", hb + "/api/schedules", H)
         ok(st == 200 and all(x["next"] > now() for x in v["schedules"] if x["id"] == s2["id"]), "next run listed")
+
+        # results into a chat the person chose
+        def wait_for(test):
+            for _ in range(200):
+                v = test()
+                if v:
+                    return v
+                time.sleep(0.05)
+            return test()
+        talk = {"id": "conv-trade0001", "title": "Day trading", "updated": 3000, "created": 2900,
+                "messages": [{"id": "u1", "role": "user", "content": "hi"},
+                             {"id": "a1", "role": "assistant", "content": "hello", "status": "done"}]}
+        ok(http("PUT", hb + "/api/chats/conv-trade0001", H, talk)[0] == 200, "a chat for the results")
+        ok(http("PUT", hb + "/api/schedules/" + s2["id"], H, {"chat": "../etc"})[0] == 400
+           and http("PUT", hb + "/api/schedules/nosuch000", H, {"chat": ""})[0] == 404, "bad chat id or schedule refused")
+        st, v = http("PUT", hb + "/api/schedules/" + s2["id"], H, {"chat": "conv-trade0001"})
+        ok(st == 200 and v["chat"] == "conv-trade0001", "a schedule's results can go to a chosen chat")
+        ok("sched-chat" in http("GET", hb + "/api/info", H)[1]["features"], "the page is told it can")
+        many = len(http("GET", hb + "/api/chats", H)[1]["chats"])
+        http("POST", hb + "/api/schedules/%s/run" % s2["id"], H)
+        full = wait_for(lambda: (lambda c: c if len(c["messages"]) == 4 else None)(
+            http("GET", hb + "/api/chats/conv-trade0001", H)[1]))
+        ms4 = (full or {}).get("messages") or [{}] * 4
+        ok(full and ms4[2]["role"] == "user" and ms4[2]["content"] == "Morning brief"
+           and ms4[2]["sched"]["name"] == "Morning brief" and ms4[3]["content"] == "the answer",
+           "the result is added to that chat, marked as a scheduled run")
+        wait_for(lambda: not box["home"].running)
+        ok(len(http("GET", hb + "/api/chats", H)[1]["chats"]) == many, "and no new chat is made")
+        ok(full and full["updated"] > 3000 and full["active"] == full["updated"]
+           and full["schedIds"] == [ms4[2]["id"], ms4[3]["id"]], "the chat moves to the top and lists the result")
+        # a device busy in that chat meanwhile saves its newer copy without the result: it is kept
+        busy = dict(talk, updated=full["updated"] + 5, messages=talk["messages"] + [
+            {"id": "u2", "role": "user", "content": "and now?"}, {"id": "a2", "role": "assistant", "content": "ok"}])
+        st, v = http("PUT", hb + "/api/chats/conv-trade0001", H, busy)
+        ok(st == 200 and v["merged"] and v["updated"] > busy["updated"], "a copy that never had the result is merged")
+        got = http("GET", hb + "/api/chats/conv-trade0001", H)[1]
+        ok([m["id"] for m in got["messages"]] == ["u1", "a1", "u2", "a2", ms4[2]["id"], ms4[3]["id"]],
+           "the result is kept, after the device's messages")
+        # a device that had it, then removed it (edited an earlier message): it stays removed
+        cut = dict(got, updated=got["updated"] + 5, messages=got["messages"][:2])
+        st, v = http("PUT", hb + "/api/chats/conv-trade0001", H, cut)
+        ok(st == 200 and not v["merged"] and len(http("GET", hb + "/api/chats/conv-trade0001", H)[1]["messages"]) == 2,
+           "a result removed on a device that had it stays removed")
+        # that chat deleted: this result and later ones get a chat of their own
+        http("DELETE", hb + "/api/chats/conv-trade0001", H)
+        http("POST", hb + "/api/schedules/%s/run" % s2["id"], H)
+        wait_for(lambda: len(http("GET", hb + "/api/chats", H)[1]["chats"]) == many)     # one gone, one new
+        wait_for(lambda: not box["home"].running)
+        ok(len(http("GET", hb + "/api/chats", H)[1]["chats"]) == many
+           and "conv-trade0001" not in [c["id"] for c in http("GET", hb + "/api/chats", H)[1]["chats"]]
+           and next(x for x in load_schedules() if x["id"] == s2["id"])["chat"] == "",
+           "its chat deleted, the result is a new chat and the schedule goes back to that")
+        st, s3 = http("POST", hb + "/api/schedules", H, {"when": "daily 06:00", "task": "x", "chat": "conv-abcd1234"})
+        ok(st == 200 and s3["chat"] == "conv-abcd1234", "a new schedule can name its chat")
+        http("DELETE", hb + "/api/schedules/" + s3["id"], H)
 
         # --- phone notifications (need `cryptography`: the installer puts it in ~/.mtplx/pylib)
         try:
