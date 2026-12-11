@@ -2,7 +2,7 @@
 #
 # mtplx-homebase-install.sh
 #
-# Version: 2026-12-11-0010
+# Version: 2026-12-11-0230
 #
 # Makes an always-on Mac of yours your MTPLX *home base* (a Windows PC: the .ps1). It keeps
 # your memory, chat history and schedules for all your devices, and runs schedules at any hour.
@@ -56,7 +56,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-11-0010"
+HOMEBASE_INSTALLER_VERSION="2026-12-11-0230"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -298,6 +298,8 @@ RESULTS = HOME / "schedules" / "results"
 STATE = HOME / "client-state.json"
 HB_CONF = HOME / "homebase.json"
 HB_KEY = HOME / "homebase.key"
+HB_NEXT_KEY = HOME / "homebase.next-key"      # a new key while it is being swapped in (see Home.rekey_*)
+KEYREQ_SEEN = HOME / "key-requests-seen.json"  # key requests already announced to an approver
 LOGS = HOME / "logs"
 PYLIB = Path(os.environ.get("MTPLX_PYLIB") or (HOME / "pylib"))    # `cryptography`, for notifications
 PROFILE_MAX, NOTE_MAX, FACT_MAX = 1600, 4000, 500
@@ -747,6 +749,10 @@ def credentials() -> tuple:
         raise Fail("no MTPLX key found: run the home base installer again (it asks for it), or put "
                    "your key alone in %s (readable by your account only)" % HB_KEY)
     return base.rstrip("/"), key
+
+
+REKEY_WAIT = 3600          # a key swap the host never completed is dropped after this
+APPROVER_EVERY = 300       # how often an approver's home base looks for new key requests
 
 
 def home_token(key: str) -> str:
@@ -2286,6 +2292,11 @@ class Home:
         self.lock = threading.Lock()
         self.fails = {}                     # client -> times of wrong keys
         self.locked = {}                    # client -> locked until
+        # a new key being swapped in: its code is accepted too until the swap ends (see rekey_*)
+        self.next_owner = conf.get("next_owner") or ""
+        self.next_at = float(conf.get("next_at") or 0)
+        self.next_try = 0.0
+        self.approver_at = 0.0
 
     def check(self, header: str) -> str:
         """Returns ok, old or wrong. "old" is the owner's key sent the way pages and plugins
@@ -2294,6 +2305,8 @@ class Home:
         if tok.startswith("mtr_"):
             tok = home_token(header[7:].strip())
         if tok and hmac.compare_digest(tok, self.owner):
+            return "ok"
+        if tok and self.next_owner and hmac.compare_digest(tok, self.next_owner):
             return "ok"
         if tok and self.legacy and hmac.compare_digest(tok, self.legacy):
             return "old"
@@ -2339,7 +2352,132 @@ class Home:
         threading.Thread(target=go, daemon=True).start()
         return True
 
+    # -- a new key for the owner (they replaced theirs in the chat page) ------------------
+    # 1. rekey_start(new key), sent with the old key's code: the new code is accepted too.
+    # 2. The page swaps the key at the host (POST /v1/keys/replace).
+    # 3. rekey_confirm(): once the host accepts the new key, it replaces the old one everywhere
+    #    on this computer (the OpenCode config and the MTPLX plugins in it, homebase.key) and the
+    #    old code stops working. The scheduler tries this every minute too, so a page that went
+    #    away after step 2 is fine; a swap that never happened is dropped after REKEY_WAIT.
+    def rekey_start(self, new_key: str) -> dict:
+        if not re.match(r"^mtr_[A-Za-z0-9_-]{32,64}$", new_key or ""):
+            raise Fail("that is not a new key")
+        atomic_write(HB_NEXT_KEY, new_key + "\n")
+        conf = read_json(HB_CONF, {})
+        conf.update(next_owner=home_token(new_key), next_at=now())
+        atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
+        self.next_owner, self.next_at, self.next_try = conf["next_owner"], conf["next_at"], 0.0
+        log("home base: a new key is being swapped in")
+        return {"pending": True}
+
+    def rekey_cancel(self, why: str = "cancelled") -> None:
+        conf = read_json(HB_CONF, {})
+        conf.pop("next_owner", None)
+        conf.pop("next_at", None)
+        atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
+        try:
+            HB_NEXT_KEY.unlink()
+        except OSError:
+            pass
+        if self.next_owner:
+            log("home base: the key swap ended without a new key (%s)" % why)
+        self.next_owner, self.next_at = "", 0.0
+
+    def rekey_confirm(self) -> dict:
+        if not self.next_owner:
+            raise Fail("no new key is waiting")
+        try:
+            new = HB_NEXT_KEY.read_text("utf-8").strip()
+        except OSError:
+            self.rekey_cancel("its file is gone")
+            raise Fail("no new key is waiting")
+        base, old = credentials()
+        st, v = http("GET", base + "/v1/key", new, timeout=15)
+        if st != 200:
+            raise Fail("the host does not accept the new key yet (%s)" % err_text(v))
+        places = []
+        files = [OPENCODE_CONFIG] + sorted((OPENCODE_CONFIG.parent / "plugins").glob("mtplx-*/*.js"))
+        for f in files:
+            try:
+                text = f.read_text("utf-8")
+            except OSError:
+                continue
+            if old and old in text:
+                atomic_write(f, text.replace(old, new), f.stat().st_mode & 0o777)
+                places.append(f.name)
+        if HB_KEY.exists() or not places:
+            atomic_write(HB_KEY, new + "\n")
+            places.append(HB_KEY.name)
+        conf = read_json(HB_CONF, {})
+        conf.update(owner=home_token(new), auth=2)
+        conf.pop("next_owner", None)
+        conf.pop("next_at", None)
+        atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
+        try:
+            HB_NEXT_KEY.unlink()
+        except OSError:
+            pass
+        self.owner, self.legacy, self.next_owner, self.next_at = conf["owner"], host_hash(new), "", 0.0
+        log("home base: now uses the new key (updated: %s)" % ", ".join(places))
+        return {"done": True, "updated": places}
+
+    def rekey_tick(self) -> None:
+        if not self.next_owner:
+            return
+        t = now()
+        if t - self.next_at > REKEY_WAIT:
+            return self.rekey_cancel("the host never took the new key")
+        if t - self.next_try < 60:
+            return
+        self.next_try = t
+        try:
+            self.rekey_confirm()
+        except Fail:
+            pass
+
+    def approver_tick(self) -> None:
+        """For an owner who approves key requests: a notification for each new one."""
+        t = now()
+        if t - self.approver_at < APPROVER_EVERY:
+            return
+        self.approver_at = t
+        subs = push_list()
+        if not subs:
+            return
+        try:
+            base, key = credentials()
+        except Fail:
+            return
+        st, me = http("GET", base + "/v1/key", key, timeout=15)
+        if st != 200 or not me.get("approver"):
+            return
+        st, v = http("GET", base + "/v1/key-requests", key, timeout=15)
+        if st != 200:
+            return
+        waiting = [r for r in v.get("requests") or [] if isinstance(r, dict) and r.get("status") == "pending"]
+        seen = set(read_json(KEYREQ_SEEN, {}).get("ids") or [])
+        atomic_write(KEYREQ_SEEN, json.dumps({"ids": [r["id"] for r in waiting]}) + "\n")
+        for r in waiting:
+            if r["id"] in seen:
+                continue
+
+            def build(sub, r=r):
+                zh = sub.get("lang") == "zh"
+                return {"title": ("🔑 " + ("密钥申请：" if zh else "Key request: ") + str(r.get("name", "")))[:80],
+                        "body": (("核对码 " if zh else "Check code ") + str(r.get("check", "")) +
+                                 (" · 打开聊天页面同意或拒绝。" if zh else " · open the chat page to approve or decline.")),
+                        "tag": "key-request-" + r["id"], "url": "/chat.html#key-requests"}
+            try:
+                push_to(subs, build)
+            except Exception as e:
+                log("notifications: %s" % e)
+
     def tick(self) -> None:
+        for job in (self.rekey_tick, self.approver_tick):
+            try:
+                job()
+            except Exception as e:
+                log("home base: %s" % e)
         t = now()
         for s in load_schedules():
             if not s.get("enabled", True) or s.get("last_status") == "running" and s["id"] in self.running:
@@ -2501,6 +2639,15 @@ def make_handler(home: Home):
                 return self.push(method, p[1:])
             if p[:1] == ["browser"]:
                 return self.browser(method, p[1:], q)
+            if p[:1] == ["rekey"] and method == "POST":
+                # the owner replaced their key in the chat page (see Home.rekey_*)
+                if p == ["rekey"]:
+                    return self.send(200, home.rekey_start(str(self.body().get("key") or "")))
+                if p == ["rekey", "confirm"]:
+                    return self.send(200, home.rekey_confirm())
+                if p == ["rekey", "cancel"]:
+                    home.rekey_cancel()
+                    return self.send(200, {"pending": False})
             return self.send(404, {"error": "not found"})
 
         def browser(self, method: str, p: list, q: dict) -> None:
@@ -3307,8 +3454,10 @@ for line in sys.stdin:
 def selftest() -> int:
     """Offline: a fake host, a temp ~/.mtplx and the real home base server on a spare port."""
     global HOME, MEM, NOTES, PROFILE, CHATS, SCHEDULES, RESULTS, STATE, HB_CONF, HB_KEY, LOGS
-    global PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL, BROWSER_DIR
+    global PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL, BROWSER_DIR, OPENCODE_CONFIG, HB_NEXT_KEY, KEYREQ_SEEN
     tmp = Path(tempfile.mkdtemp(prefix="mtplx-assist-test-"))
+    OPENCODE_CONFIG = tmp / "opencode" / "opencode.jsonc"     # never the real one
+    HB_NEXT_KEY, KEYREQ_SEEN = tmp / "homebase.next-key", tmp / "key-requests-seen.json"
     HOME, MEM = tmp, tmp / "memory"
     NOTES, PROFILE, CHATS = MEM / "notes", MEM / "profile.md", tmp / "chats"
     SCHEDULES, RESULTS, STATE = tmp / "schedules.json", tmp / "schedules" / "results", tmp / "client-state.json"
@@ -3344,9 +3493,16 @@ def selftest() -> int:
             return self.headers.get("Authorization") == "Bearer " + KEY
 
         def do_GET(self):
+            p = self.path.split("?")[0]
+            bearer = (self.headers.get("Authorization") or "")[7:]
+            if p == "/v1/key" and bearer in seen.get("new_keys", ()):
+                return self.reply(200, {"name": "me", "approver": False})
             if not self.authed():
                 return self.reply(401, {"error": "no"})
-            p = self.path.split("?")[0]
+            if p == "/v1/key":
+                return self.reply(200, {"name": "me", "approver": bool(seen.get("approver"))})
+            if p == "/v1/key-requests":
+                return self.reply(200, {"requests": seen.get("reqs", [])})
             if p == "/v1/models":
                 return self.reply(200, {"data": [{"id": "mtplx-qwen4-35b-a3b"}, {"id": "other"}]})
             if p == "/v1/chat/jobs/cj1":
@@ -3968,6 +4124,77 @@ def selftest() -> int:
                "a device whose browser dropped it (410) is forgotten")
             ok(http("DELETE", hb + "/api/push/" + pid, H)[1]["ok"] and not push_list(), "a device turns it off")
             psvc.shutdown()
+        # --- key requests: an approver's home base announces each new one, once
+        sent, real = [], (push_list, push_to)
+        globals()["push_list"] = lambda: [{"endpoint": "https://push.example/x", "lang": "en"}]
+        globals()["push_to"] = lambda subs, build: sent.extend(build(x) for x in subs) or {}
+        try:
+            seen["approver"] = True
+            seen["reqs"] = [{"id": "kr_aaaaaaaa1", "name": "Grace", "check": "3F9-A21", "status": "pending"},
+                            {"id": "kr_bbbbbbbb2", "name": "Old", "check": "000-000", "status": "approved"}]
+            hk = Home({"owner": H})
+            hk.approver_tick()
+            ok(len(sent) == 1 and "Grace" in sent[0]["title"] and "3F9-A21" in sent[0]["body"]
+               and sent[0]["url"] == "/chat.html#key-requests", "key requests: an approver hears of a new one")
+            hk.approver_at = 0
+            hk.approver_tick()
+            ok(len(sent) == 1, "key requests: once")
+            seen["reqs"].append({"id": "kr_cccccccc3", "name": "Dana", "check": "111-222", "status": "pending"})
+            hk.approver_tick()
+            ok(len(sent) == 1, "key requests: at most every 5 minutes")
+            seen["approver"], hk.approver_at = False, 0
+            hk.approver_tick()
+            ok(len(sent) == 1, "key requests: nothing for someone who does not approve")
+        finally:
+            globals()["push_list"], globals()["push_to"] = real
+
+        # --- a new key for the owner (replaced in the chat page): swapped in everywhere
+        NEW = "mtr_" + "N" * 40
+        H2 = home_token(NEW)
+        plug = OPENCODE_CONFIG.parent / "plugins" / "mtplx-memory" / "index.js"
+        plug.parent.mkdir(parents=True, exist_ok=True)
+        OPENCODE_CONFIG.write_text('{\n  // my settings\n  "provider": {"mtplx-a": {"options": {"apiKey": "%s"}},'
+                                   ' "mtplx-b": {"options": {"apiKey": "%s"}}}\n}\n' % (KEY, KEY))
+        plug.write_text('const KEY = "%s";\n' % KEY)
+        os.chmod(plug, 0o644)
+        ok(http("GET", hb + "/api/info", H2)[0] == 401, "rekey: the new key's code does not open it yet")
+        ok(http("POST", hb + "/api/rekey", H, {"key": "mtr_short"})[0] == 400, "rekey: not a key")
+        ok(http("POST", hb + "/api/rekey", "", {"key": NEW})[0] == 401, "rekey: needs the owner")
+        st, v = http("POST", hb + "/api/rekey", H, {"key": NEW})
+        ok(st == 200 and http("GET", hb + "/api/info", H2)[0] == 200 and http("GET", hb + "/api/info", H)[0] == 200,
+           "rekey: both codes open it while the key is swapped")
+        st, v = http("POST", hb + "/api/rekey/confirm", H2)
+        ok(st == 400 and "does not accept" in v["error"] and http("GET", hb + "/api/info", H)[0] == 200,
+           "rekey: nothing changes before the host takes the new key")
+        seen["new_keys"] = {NEW}
+        st, v = http("POST", hb + "/api/rekey/confirm", H2)
+        cfg = OPENCODE_CONFIG.read_text()
+        ok(st == 200 and v["done"] and cfg.count(NEW) == 2 and KEY not in cfg and "// my settings" in cfg
+           and plug.read_text() == 'const KEY = "%s";\n' % NEW and oct(plug.stat().st_mode & 0o777) == "0o644",
+           "rekey: the OpenCode config and the MTPLX plugins have the new key, the rest untouched: %s" % v)
+        ok(http("GET", hb + "/api/info", H)[0] == 401 and http("GET", hb + "/api/info", H2)[0] == 200,
+           "rekey: the old code no longer opens it")
+        c = read_json(HB_CONF, {})
+        ok(c.get("owner") == H2 and "next_owner" not in c and not HB_NEXT_KEY.exists(), "rekey: saved")
+        # the page went away after the host swap: the scheduler finishes it; one never swapped expires
+        NEW2, NEW3 = "mtr_" + "M" * 40, "mtr_" + "P" * 40
+        os.environ["MTPLX_KEY"] = NEW
+        hk = Home(read_json(HB_CONF, {}))
+        hk.rekey_start(NEW2)
+        hk.rekey_tick()
+        ok(hk.next_owner and read_json(HB_CONF, {}).get("owner") == H2, "rekey: waits while the host refuses it")
+        seen["new_keys"] = {NEW, NEW2}
+        hk.next_try = 0
+        hk.rekey_tick()
+        ok(not hk.next_owner and read_json(HB_CONF, {}).get("owner") == home_token(NEW2)
+           and NEW2 in OPENCODE_CONFIG.read_text(), "rekey: the scheduler completes it once the host takes it")
+        os.environ["MTPLX_KEY"] = NEW2
+        hk.rekey_start(NEW3)
+        hk.next_at -= REKEY_WAIT + 1
+        hk.rekey_tick()
+        ok(not hk.next_owner and "next_owner" not in read_json(HB_CONF, {}) and not HB_NEXT_KEY.exists()
+           and read_json(HB_CONF, {}).get("owner") == home_token(NEW2), "rekey: a swap never finished is dropped")
+        os.environ["MTPLX_KEY"] = KEY
         print("selftest: %d checks passed" % passed[0])
         return 0
     finally:

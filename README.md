@@ -136,13 +136,10 @@ How to:
 1. **Tailscale access** — your machine must be in the host's tailnet. The
    installer installs Tailscale and logs you in, but you need tailnet
    credentials from the network owner.
-2. **An API key** — ask the host admin to run:
-
-   ```bash
-   ./mtplx-router.sh key add <Your Name>
-   ```
-
-   They will give you the key value (`mtr_...`, shown once).
+2. **An API key** — request one on the chat page (https://luckysourdough.com/chat.html →
+   *Request one*). Your browser makes the key (`mtr_...`) and shows it once; the host admin
+   approves the request without ever seeing the key. (The admin can still make one with
+   `./mtplx-router.sh key add <Your Name>`, but then they have seen it.)
 
 ---
 
@@ -284,12 +281,8 @@ moment and retry.
 
 ### Key rejected (401)
 
-The host admin may have revoked your key. Ask them to run:
-
-```bash
-./mtplx-router.sh key rm <Your Name>
-./mtplx-router.sh key add <Your Name>
-```
+If you replaced your key in the chat page (Settings → Key), run the installer again with the
+new one. Otherwise the host admin may have revoked it: request a new key on the chat page.
 
 Then re-run the client installer with the new key.
 
