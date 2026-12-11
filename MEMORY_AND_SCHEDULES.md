@@ -73,8 +73,8 @@ shares it.
 
 ## Schedules
 
-With a home base, add schedules in the chat page: just ask in a chat ("every weekday at 7, give
-me…"), or use Settings → Home base → Add a schedule. You can also use `mtplx-assist` on the home
+With a home base, add schedules in the chat page: ask in a chat with **Tools** on ("every weekday
+at 7, give me…"), or use Settings → Home base → Add a schedule. You can also use `mtplx-assist` on the home
 base itself (on Windows, in PowerShell: `python ~\.mtplx\bin\mtplx-assist schedule list`).
 Without one, on a Mac, run `mtplx-homebase-install.sh --laptop` first: it installs
 `mtplx-assist` but starts no home base. On Windows, schedules need a home base.
@@ -185,7 +185,7 @@ devices. If your key leaks, ask the host admin for a new one and run the install
 
 With a home base, your memory, chat history and schedules live on it. Schedules run there
 at any hour, and each result shows up in the chat page. You can add schedules
-from the chat page too: ask for one in a chat, or use Settings → Home base.
+from the chat page too: ask for one in a chat with Tools on, or use Settings → Home base.
 
 ### Where results go
 
@@ -208,21 +208,26 @@ the schedule ran them rather than you.
 
 ### Asking for a schedule in a chat
 
-In the chat page, with a home base connected, ask in your own words: "every weekday half an
-hour after the market opens, give me option ideas", "stop the daily option ideas", "move it to
-6:45". The model sets it up and a line under its reply shows what happened, with Undo:
+Turn on **Tools** (the button under the message box), then ask in your own words: "every weekday
+half an hour after the market opens, give me option ideas", "check in on my breakfast, lunch and
+dinner", "stop the daily option ideas", "move it to 6:45". The model suggests each schedule under
+its reply, with the task each run will do:
 
-    ⏰ Scheduled "Daily option ideas": weekdays 07:00, with tools · results come to this chat · next Fri 7:00 AM   Undo
+    ⏰ Schedule "Lunch check-in": daily 13:23, with tools · results come to this chat
+       Ask what I had for lunch and add it to my health log.
+       [Add]  [Skip]
 
-If you don't see that line, nothing was scheduled. Times are in the home base's time zone, and
-the model converts the times you give. Asking again with the same name replaces that schedule.
-There are no one-time runs ("tomorrow at 3pm"): schedules repeat. Results come to the chat you
-asked in; say so if you want each one in a new chat. Each run sees your saved profile and the
-notes its task is about, but not the chat's earlier messages.
+Nothing is set up until you press **Add**; the line then says when it runs next, with Undo. A
+reply can suggest up to five. If there is no such line, nothing was scheduled, whatever the reply
+says. It asks first because the agent reads web pages, and a page could try to talk it into adding
+a schedule. Times are in the home base's time zone, and the model converts the times you give.
+A schedule with the same name as one you have replaces it. There are no one-time runs ("tomorrow
+at 3pm"): schedules repeat. Results come to the chat you asked in; say so if you want each one in
+a new chat. Each run sees your saved profile and the notes its task is about, but not the chat's
+earlier messages.
 
-Without a home base, the model is told it can't schedule anything, so it says so instead of
-pretending. The host's agent (Tools on) has no way to schedule anything either: only that line
-under the reply means a schedule exists.
+With Tools off the model can't schedule: it tells you to turn Tools on. Without a home base it
+tells you it can't schedule anything, instead of pretending.
 
 ### Notifications when a schedule finishes
 
