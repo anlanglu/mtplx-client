@@ -2092,11 +2092,13 @@ class Home:
         self.next_owner = conf.get("next_owner") or ""
         self.next_at = float(conf.get("next_at") or 0)
         self.next_try = 0.0
+        self.prev_owners = [x for x in conf.get("prev_owners") or [] if isinstance(x, str)]
         self.approver_at = 0.0
 
     def check(self, header: str) -> str:
-        """Returns ok, old or wrong. "old" is the owner's key sent the way pages and plugins
-        did until the 2026-12-09 update: refused, but not counted as a wrong try."""
+        """Returns ok, old, replaced or wrong. "old" is the owner's key sent the way pages and
+        plugins did until the 2026-12-09 update; "replaced" is a key the owner has since replaced
+        (a device that has not heard yet). Both are refused, but not counted as wrong tries."""
         tok = header[7:].strip().lower() if header.lower().startswith("bearer ") else ""
         if tok.startswith("mtr_"):
             tok = home_token(header[7:].strip())
@@ -2106,6 +2108,8 @@ class Home:
             return "ok"
         if tok and self.legacy and hmac.compare_digest(tok, self.legacy):
             return "old"
+        if tok and any(hmac.compare_digest(tok, x) for x in self.prev_owners):
+            return "replaced"
         return "wrong"
 
     def authorized(self, header: str) -> bool:
@@ -2154,23 +2158,49 @@ class Home:
     # 3. rekey_confirm(): once the host accepts the new key, it replaces the old one everywhere
     #    on this computer (the OpenCode config and the MTPLX plugins in it, homebase.key) and the
     #    old code stops working. The scheduler tries this every minute too, so a page that went
-    #    away after step 2 is fine; a swap that never happened is dropped after REKEY_WAIT.
+    #    away after step 2 is fine. After REKEY_WAIT, a swap is dropped if the host still takes the
+    #    old key (it never happened); while the host cannot be asked, it keeps waiting.
+    def _conf_update(self, change: dict, drop: tuple = ()) -> dict:
+        """Change homebase.json under its lock (the browser settings write it too)."""
+        with Locked(HB_CONF):
+            conf = read_json(HB_CONF, {})
+            conf.update(change)
+            for k in drop:
+                conf.pop(k, None)
+            atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
+        return conf
+
+    def _saved_keys(self) -> list:
+        """Keys saved on this computer: the OpenCode config's (or MTPLX_KEY), then homebase.key."""
+        found = []
+        try:
+            found.append(credentials()[1])
+        except Fail:
+            pass
+        try:
+            found.append(HB_KEY.read_text("utf-8").strip())
+        except OSError:
+            pass
+        return [k for k in found if k.startswith("mtr_")]
+
+    def owner_key(self) -> str:
+        """The owner's key as saved on this computer, or "" (the owner code is made from it)."""
+        return next((k for k in self._saved_keys() if hmac.compare_digest(home_token(k), self.owner)), "")
+
     def rekey_start(self, new_key: str) -> dict:
         if not re.match(r"^mtr_[A-Za-z0-9_-]{32,64}$", new_key or ""):
             raise Fail("that is not a new key")
+        if not self.owner_key():
+            raise Fail("this home base does not have your key saved, so it cannot switch to a new one "
+                       "by itself: after replacing the key, run the home base installer again with it")
         atomic_write(HB_NEXT_KEY, new_key + "\n")
-        conf = read_json(HB_CONF, {})
-        conf.update(next_owner=home_token(new_key), next_at=now())
-        atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
+        conf = self._conf_update({"next_owner": home_token(new_key), "next_at": now()})
         self.next_owner, self.next_at, self.next_try = conf["next_owner"], conf["next_at"], 0.0
         log("home base: a new key is being swapped in")
         return {"pending": True}
 
     def rekey_cancel(self, why: str = "cancelled") -> None:
-        conf = read_json(HB_CONF, {})
-        conf.pop("next_owner", None)
-        conf.pop("next_at", None)
-        atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
+        self._conf_update({}, drop=("next_owner", "next_at"))
         try:
             HB_NEXT_KEY.unlink()
         except OSError:
@@ -2180,6 +2210,7 @@ class Home:
         self.next_owner, self.next_at = "", 0.0
 
     def rekey_confirm(self) -> dict:
+        """Switch to the new key once the host shows it replaced this home base's own key."""
         if not self.next_owner:
             raise Fail("no new key is waiting")
         try:
@@ -2187,10 +2218,22 @@ class Home:
         except OSError:
             self.rekey_cancel("its file is gone")
             raise Fail("no new key is waiting")
-        base, old = credentials()
-        st, v = http("GET", base + "/v1/key", new, timeout=15)
+        old = self.owner_key()
+        moved = not old and new in self._saved_keys()     # an earlier try got as far as the files
+        if not old and not moved:
+            raise Fail("your old key is no longer saved on this computer: run the home base installer "
+                       "again with the new key")
+        base = credentials()[0]
+        try:
+            st, v = http("GET", base + "/v1/key" + ("?prev=" + host_hash(old) if old else ""), new, timeout=15)
+        except (OSError, ValueError) as e:
+            raise Fail("the host could not be reached (%s)" % e)
         if st != 200:
             raise Fail("the host does not accept the new key yet (%s)" % err_text(v))
+        if old and not (isinstance(v, dict) and v.get("prev_replaced")):
+            # a valid key, but not one that replaced the owner's: never hand it the home base
+            self.rekey_cancel("the new key is not a replacement for this home base's key")
+            raise Fail("the host says that key did not replace this home base's key")
         places = []
         files = [OPENCODE_CONFIG] + sorted((OPENCODE_CONFIG.parent / "plugins").glob("mtplx-*/*.js"))
         for f in files:
@@ -2204,16 +2247,15 @@ class Home:
         if HB_KEY.exists() or not places:
             atomic_write(HB_KEY, new + "\n")
             places.append(HB_KEY.name)
-        conf = read_json(HB_CONF, {})
-        conf.update(owner=home_token(new), auth=2)
-        conf.pop("next_owner", None)
-        conf.pop("next_at", None)
-        atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
+        prev = ([self.owner] + [x for x in self.prev_owners if x != self.owner])[:3]
+        conf = self._conf_update({"owner": home_token(new), "auth": 2, "prev_owners": prev},
+                                 drop=("next_owner", "next_at"))
         try:
             HB_NEXT_KEY.unlink()
         except OSError:
             pass
         self.owner, self.legacy, self.next_owner, self.next_at = conf["owner"], host_hash(new), "", 0.0
+        self.prev_owners = prev
         log("home base: now uses the new key (updated: %s)" % ", ".join(places))
         return {"done": True, "updated": places}
 
@@ -2221,15 +2263,29 @@ class Home:
         if not self.next_owner:
             return
         t = now()
-        if t - self.next_at > REKEY_WAIT:
-            return self.rekey_cancel("the host never took the new key")
         if t - self.next_try < 60:
             return
         self.next_try = t
         try:
             self.rekey_confirm()
-        except Fail:
+            return
+        except Exception:
             pass
+        if not self.next_owner or t - self.next_at <= REKEY_WAIT:
+            return
+        # past the wait (or back from sleep): drop the swap only if it never happened at the host
+        old = self.owner_key()
+        if not old:
+            return self.rekey_cancel("the old key is no longer saved on this computer")
+        try:
+            st, v = http("GET", credentials()[0] + "/v1/key", old, timeout=15)
+        except Exception:
+            return                              # the host cannot be asked: keep waiting
+        kind = (v.get("error") or {}).get("type") if isinstance(v, dict) and isinstance(v.get("error"), dict) else ""
+        if st == 200:
+            self.rekey_cancel("the host never took the new key")
+        elif st == 401 and kind != "key_replaced":
+            self.rekey_cancel("the host no longer knows the old key")
 
     def approver_tick(self) -> None:
         """For an owner who approves key requests: a notification for each new one."""
@@ -2409,6 +2465,9 @@ def make_handler(home: Home):
                 if who == "old":
                     return self.send(401, {"error": "update needed: reload the chat page, or run the MTPLX "
                                                     "installer again with --update", "update": True})
+                if who == "replaced":
+                    return self.send(401, {"error": "this key was replaced with a new one: use the new key",
+                                           "replaced": True})
                 if who != "ok":
                     if self.headers.get("Authorization"):   # a wrong key; no key at all (scanners) is not a try
                         home.wrong_try(client)
@@ -3291,8 +3350,12 @@ def selftest() -> int:
         def do_GET(self):
             p = self.path.split("?")[0]
             bearer = (self.headers.get("Authorization") or "")[7:]
+            if bearer in seen.get("replaced_keys", ()):
+                return self.reply(401, {"error": {"message": "replaced", "type": "key_replaced"}})
             if p == "/v1/key" and bearer in seen.get("new_keys", ()):
-                return self.reply(200, {"name": "me", "approver": False})
+                prev = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("prev", [""])[0]
+                return self.reply(200, {"name": "me", "approver": False,
+                                        "prev_replaced": prev in seen.get("replaced", ())})
             if not self.authed():
                 return self.reply(401, {"error": "no"})
             if p == "/v1/key":
@@ -3962,24 +4025,35 @@ def selftest() -> int:
         st, v = http("POST", hb + "/api/rekey/confirm", H2)
         ok(st == 400 and "does not accept" in v["error"] and http("GET", hb + "/api/info", H)[0] == 200,
            "rekey: nothing changes before the host takes the new key")
-        seen["new_keys"] = {NEW}
+        seen["new_keys"] = {NEW}            # a valid key, but the host does not say it replaced ours
+        st, v = http("POST", hb + "/api/rekey/confirm", H2)
+        ok(st == 400 and "did not replace" in v["error"] and http("GET", hb + "/api/info", H2)[0] == 401
+           and http("GET", hb + "/api/info", H)[0] == 200 and KEY in OPENCODE_CONFIG.read_text(),
+           "rekey: someone else's valid key is refused and the swap dropped: %s" % v)
+        seen["replaced"] = {host_hash(KEY)}
+        ok(http("POST", hb + "/api/rekey", H, {"key": NEW})[0] == 200, "rekey: started again")
         st, v = http("POST", hb + "/api/rekey/confirm", H2)
         cfg = OPENCODE_CONFIG.read_text()
         ok(st == 200 and v["done"] and cfg.count(NEW) == 2 and KEY not in cfg and "// my settings" in cfg
            and plug.read_text() == 'const KEY = "%s";\n' % NEW and oct(plug.stat().st_mode & 0o777) == "0o644",
            "rekey: the OpenCode config and the MTPLX plugins have the new key, the rest untouched: %s" % v)
-        ok(http("GET", hb + "/api/info", H)[0] == 401 and http("GET", hb + "/api/info", H2)[0] == 200,
-           "rekey: the old code no longer opens it")
+        st, v = http("GET", hb + "/api/info", H)
+        ok(st == 401 and v.get("replaced") and http("GET", hb + "/api/info", H2)[0] == 200,
+           "rekey: the old code no longer opens it, and is told it was replaced")
+        codes = [http("GET", hb + "/api/info", H)[0] for _ in range(LOCK_TRIES + 2)]
+        ok(codes[-1] == 401 and http("GET", hb + "/api/info", H2)[0] == 200,
+           "rekey: a device still on the old key is not locked out: %s" % codes[-3:])
         c = read_json(HB_CONF, {})
-        ok(c.get("owner") == H2 and "next_owner" not in c and not HB_NEXT_KEY.exists(), "rekey: saved")
+        ok(c.get("owner") == H2 and "next_owner" not in c and not HB_NEXT_KEY.exists()
+           and c.get("prev_owners") == [H], "rekey: saved")
         # the page went away after the host swap: the scheduler finishes it; one never swapped expires
-        NEW2, NEW3 = "mtr_" + "M" * 40, "mtr_" + "P" * 40
+        NEW2, NEW3, NEW4 = "mtr_" + "M" * 40, "mtr_" + "P" * 40, "mtr_" + "Q" * 40
         os.environ["MTPLX_KEY"] = NEW
         hk = Home(read_json(HB_CONF, {}))
         hk.rekey_start(NEW2)
         hk.rekey_tick()
         ok(hk.next_owner and read_json(HB_CONF, {}).get("owner") == H2, "rekey: waits while the host refuses it")
-        seen["new_keys"] = {NEW, NEW2}
+        seen["new_keys"], seen["replaced"] = {NEW, NEW2}, {host_hash(KEY), host_hash(NEW)}
         hk.next_try = 0
         hk.rekey_tick()
         ok(not hk.next_owner and read_json(HB_CONF, {}).get("owner") == home_token(NEW2)
@@ -3990,6 +4064,26 @@ def selftest() -> int:
         hk.rekey_tick()
         ok(not hk.next_owner and "next_owner" not in read_json(HB_CONF, {}) and not HB_NEXT_KEY.exists()
            and read_json(HB_CONF, {}).get("owner") == home_token(NEW2), "rekey: a swap never finished is dropped")
+        hk.rekey_start(NEW3)                # the host swapped it while this computer slept for hours
+        hk.next_at -= REKEY_WAIT + 1
+        seen["new_keys"].add(NEW3)
+        seen["replaced"].add(host_hash(NEW2))
+        hk.rekey_tick()
+        ok(not hk.next_owner and read_json(HB_CONF, {}).get("owner") == home_token(NEW3),
+           "rekey: a swap made while this computer slept still completes")
+        os.environ["MTPLX_KEY"] = NEW3
+        hk.rekey_start(NEW4)                # the host has replaced the old key but cannot confirm the new one yet
+        hk.next_at -= REKEY_WAIT + 1
+        seen["replaced_keys"] = {NEW3}
+        hk.rekey_tick()
+        ok(hk.next_owner and HB_NEXT_KEY.exists(), "rekey: kept while the host says the old key was replaced")
+        hk.rekey_cancel()
+        seen["replaced_keys"] = set()
+        try:
+            Home(dict(read_json(HB_CONF, {}), owner=home_token("mtr_" + "Z" * 40))).rekey_start(NEW4)
+            ok(False, "rekey: refused when the owner's key is not on this computer")
+        except Fail:
+            ok(True, "rekey: refused when the owner's key is not on this computer")
         os.environ["MTPLX_KEY"] = KEY
         print("selftest: %d checks passed" % passed[0])
         return 0

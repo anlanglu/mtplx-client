@@ -334,10 +334,18 @@ connected to your home base. What happens:
 - The browser makes a new key and shows it once; save it.
 - Your home base learns the new key first (it accepts both while the swap happens), then
   switches to it once the host has, and **updates OpenCode on that computer too**: the key in
-  the OpenCode config and in the MTPLX plugins. If the page goes away halfway, the home base
-  finishes by itself within a minute; a swap the host never made is dropped after an hour.
-- Your other devices are told the key was replaced; sign in there with the new one and that
-  device keeps its own chats and settings.
+  the OpenCode config and in the MTPLX plugins. It switches only when the host confirms the new
+  key replaced the key saved on that computer. If the page goes away halfway, or the home base
+  is asleep or offline, it finishes by itself once it can reach the host; a swap the host never
+  made is dropped after an hour.
+- If the answer from the host is lost (the phone slept, the connection dropped), the page checks
+  whether the new key works and keeps whichever key does; reload the page if it says it could not
+  tell yet. Nothing is lost.
+- Your other devices are told the key was replaced (your home base tells them too, without
+  counting it as a wrong key); sign in there with the new one and that device keeps its own
+  chats and settings.
+- A home base that does not have your key saved (rare) cannot follow by itself: the page says so
+  and lets you go ahead; then run the home base installer on it again with the new key.
 - OpenCode on your other computers: run the installer again and paste the new key.
 - If you approve key requests, your home base sends you a phone notification for each new one
   (when notifications are on), and the chat page shows a dot and the requests under Settings →
@@ -373,11 +381,11 @@ see "A Windows PC as your home base" above.
   carry a copy of it, so people who just use the host never get it. The `.ps1` keeps its
   UTF-8 BOM (Windows PowerShell 5.1 reads a file without one in the old code page).
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 199 offline checks: a fake host, a fake push
+- `python3 mtplx-assist.py selftest` runs 205 offline checks: a fake host, a fake push
   service, a temporary `~/.mtplx`, the real home base server on a spare port, a stand-in
   for Playwright MCP behind the real browser guard, and the Windows-only rules that are plain
   functions. Without the `cryptography` package (set `MTPLX_PYLIB` to a folder that has it),
-  it skips the notification checks and runs 181.
+  it skips the notification checks and runs 187.
 - The browser (search "the browser (home base)" in `mtplx-assist.py`): Playwright MCP
   (`PLAYWRIGHT_MCP`, pinned) runs as a child over stdio with `--no-webmcp` (pages cannot add
   tools), a profile in `~/.mtplx/browser/profile` and its outlines in `browser/out`. The home
@@ -394,11 +402,16 @@ see "A Windows PC as your home base" above.
   from an earlier run is stopped by `browser/child.pid`.
 - A new key (`Home.rekey_*`; `/api/rekey`, `/api/rekey/confirm`, `/api/rekey/cancel`): the
   new key waits in `homebase.next-key` and its code in `homebase.json` `next_owner`, accepted
-  alongside the owner's, until `rekey_confirm` sees the host accept it (`GET /v1/key`). Then
+  alongside the owner's, until `rekey_confirm` sees the host accept it and confirm it replaced
+  the owner's key as saved here (`GET /v1/key?prev=<sha256 of the old key>`; `owner_key()` finds
+  the saved key whose home code is the owner's, and `rekey_start` refuses without one). Then
   every copy of the old key in the OpenCode config and `plugins/mtplx-*/*.js` is replaced (text
   replacement: comments and modes kept), `homebase.key` is written if it existed (or nothing
-  else held the key), and the old code stops working. The scheduler retries every minute and
-  gives up after `REKEY_WAIT` (1 h). `approver_tick` (every 5 min) asks the host for new key
+  else held the key), and the old code goes into `prev_owners` (last 3): it is answered "replaced"
+  (401, `replaced: true`) and not counted as a wrong try. The scheduler retries every minute;
+  after `REKEY_WAIT` (1 h) it drops the swap only if the host still takes the old key (and keeps
+  waiting while the host cannot be reached or says the old key was replaced). `homebase.json`
+  changes take `Locked(HB_CONF)`, as the browser settings do. `approver_tick` (every 5 min) asks the host for new key
   requests when this key is an approver and notifications are on; announced ids go in
   `key-requests-seen.json`.
 - Take over (owner only, `/api/browser/view|take|release|act`): `Browser.view` / `act` run fixed
