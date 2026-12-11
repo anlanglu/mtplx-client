@@ -260,6 +260,49 @@ To remove it: `./mtplx-homebase-install.sh --uninstall` (Windows: `-Uninstall`).
 
 Your memory, chats and schedules stay in `~/.mtplx`.
 
+## A browser for the agent (bookings)
+
+A home base on a Mac can also run a web browser that the agent (Tools on, in the chat page) uses
+for you: to find a restaurant table and book it, look up hotel rooms, and the like. It is Google
+Chrome on the home base, with a profile of its own, separate from your own Chrome. The home base
+installer sets it up when Node.js and Google Chrome are installed there (`brew install node`; skip
+it with `--no-browser`). It stays off until you turn it on.
+
+1. Chat page → Settings → **Home base** → **Browser** → tick "Let the agent use the browser on my
+   home base". This also adds it to Tools, as "Home browser".
+2. Sign in to the sites you use, once: pick one under "Sign in to a site" and press **Open on home
+   base**. Chrome opens on the home base's own screen; sign in there, in person or with Screen
+   Sharing. The browser stays signed in.
+3. In a chat with Tools on, ask: "Find a table for 2 this Friday around 7 near Hayes Valley on
+   OpenTable, and book the best one."
+
+What it will and won't do:
+
+- **It asks before booking.** Before any click that books, pays or cancels ("Complete
+  reservation", "Pay", "Book now", "Cancel reservation"…, or OK on the page's own "Cancel your
+  reservation?" box), the home base stops it. The agent tells
+  you what it would book (place, date and time, party size, price, deposit, cancellation terms), a
+  bar above the message box asks **Approve and continue** or **Decline**, and your devices with
+  notifications on get one. An approval allows that one click, within 10 minutes.
+- **Only the sites you allow.** The list starts with well-known booking sites (OpenTable, Resy,
+  Tock, SevenRooms, Yelp, Airbnb, Booking.com, Hotels.com, Expedia, Marriott, Hilton, Hyatt, IHG,
+  the major US airlines, Amtrak, Ticketmaster, Eventbrite, Recreation.gov, ClassPass, Mindbody,
+  Calendly). Edit it under Settings → Home base → Browser. Other sites don't open, and a click
+  that leads somewhere else is undone.
+- **No secrets.** It is told never to type passwords or card numbers: sign in yourself (step 2),
+  and keep cards saved in your accounts on those sites.
+- **Fewer tools than a person.** It can open pages, read them, click, type and pick from lists,
+  but cannot run scripts in a page, upload files or read the browser's network traffic.
+- **The limit.** The home base knows a booking button by its name. A site whose last button just
+  says "Continue" would not be stopped; the agent is still told to ask you first. Text on a web
+  page can try to trick an agent, which is why it stays on your list of sites.
+
+The agent itself runs on the shared host, so what it reads on those pages passes through the
+host's model, like anything you type; the host keeps none of it. The browser is opened with a
+browser key (`mtb_…`) that opens nothing else on your home base; **Reconnect to Tools** makes a
+new one. Unticking the box closes Chrome. Uninstalling the home base deletes the browser, including
+its sign-ins. Windows: not yet.
+
 ## Who can see what
 
 | | The shared host | Your home base |
@@ -290,10 +333,33 @@ see "A Windows PC as your home base" above.
   carry a copy of it, so people who just use the host never get it. The `.ps1` keeps its
   UTF-8 BOM (Windows PowerShell 5.1 reads a file without one in the old code page).
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 130 offline checks: a fake host, a fake push
-  service, a temporary `~/.mtplx`, the real home base server on a spare port, and the
-  Windows-only rules that are plain functions. Without the `cryptography` package (set
-  `MTPLX_PYLIB` to a folder that has it), it skips the notification checks and runs 112.
+- `python3 mtplx-assist.py selftest` runs 165 offline checks: a fake host, a fake push
+  service, a temporary `~/.mtplx`, the real home base server on a spare port, a stand-in
+  for Playwright MCP behind the real browser guard, and the Windows-only rules that are plain
+  functions. Without the `cryptography` package (set `MTPLX_PYLIB` to a folder that has it),
+  it skips the notification checks and runs 147.
+- The browser (search "the browser (home base)" in `mtplx-assist.py`): Playwright MCP
+  (`PLAYWRIGHT_MCP`, pinned) runs as a child over stdio with `--no-webmcp` (pages cannot add
+  tools), a profile in `~/.mtplx/browser/profile` and its outlines in `browser/out`. The home
+  base serves `/browser/mcp` (streamable HTTP, JSON replies) opened with the browser key (its
+  SHA-256 is in `homebase.json` `browser.key`). `Browser.call` is the guard: only
+  `BROWSER_TOOLS` (no evaluate, run code, uploads, network or console tools, no file names);
+  navigation and new tabs only to `browser.sites` (subdomains count), and a page that ends up
+  elsewhere is left (back, else `about:blank`); targets must be refs (`e123`), so a click can be
+  looked up in the page's outline; a click on a button matching `BOOK_RE` (or Enter / type with
+  submit on a page showing a `BOOK_FORM_RE` button, or accepting a page's own confirm box whose
+  message matches `DIALOG_RE`) needs `/api/browser/decide` from the owner
+  first, one click per OK, within 10 minutes. Replies lose Playwright's code echo and links to
+  files the agent cannot open. A clean stop (SIGTERM from launchd) closes Chrome; a stale child
+  from an earlier run is stopped by `browser/child.pid`.
+- The host lets a key's connection reach a tailnet address only if it is that key's own home
+  base: `home_base_proof` in `mtplx-host/mtplx_connect.py` asks `/api/info` with the key's home
+  base code, and only names that passed are allowed (tailnet addresses only, never loopback or
+  the LAN).
+- Tested on 2026-12-10 with the real qwen4 through the guard: an OpenTable search (Friday, 7 PM,
+  2 people, San Francisco: three real restaurants with their times, 1m 4s, 16 tool calls), and the
+  OK on a stand-in booking page (stopped, approved, clicked once). Not tried on purpose: a real
+  booking. Not yet tried: signing in to a site, the other sites, Windows.
 - Windows code in `mtplx-assist.py` (search `WINDOWS`): file locks with `msvcrt.locking`
   instead of `flock`; data files read with `FILE_SHARE_DELETE` (`read_text`) and saved with
   a POSIX-semantics rename (`win_rename_over`), so a save never waits for readers, with
