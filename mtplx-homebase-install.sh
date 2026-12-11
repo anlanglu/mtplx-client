@@ -2,7 +2,7 @@
 #
 # mtplx-homebase-install.sh
 #
-# Version: 2026-12-10-2315
+# Version: 2026-12-11-0010
 #
 # Makes an always-on Mac of yours your MTPLX *home base* (a Windows PC: the .ps1). It keeps
 # your memory, chat history and schedules for all your devices, and runs schedules at any hour.
@@ -56,7 +56,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-10-2315"
+HOMEBASE_INSTALLER_VERSION="2026-12-11-0010"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -1672,6 +1672,27 @@ BOOK_FORM_RE = re.compile(
 # A page's own confirm box ("Cancel your reservation?") accepted with browser_handle_dialog
 DIALOG_RE = re.compile(r"\b(cancel|book|reserv|pay|purchas|confirm|charg|order|delete|remov|refund)", re.I)
 REF_RE = re.compile(r"^(?:f\d+)?e\d+$")
+# Take over (the person drives the browser from the chat page): how long a takeover lasts
+# without the page asking again, the keys it may press, and the snippets it runs.
+TAKE_HOLD_S = 90
+TAKE_KEYS = {"Enter", "Tab", "Shift+Tab", "Backspace", "Delete", "Escape", "ArrowUp", "ArrowDown",
+             "ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End", "Space"}
+VIEW_JS = """async (page) => {
+  const img = (await page.screenshot({type: 'jpeg', quality: 55, scale: 'css', timeout: 10000})).toString('base64');
+  const vs = page.viewportSize() || {width: 0, height: 0};
+  const tabs = [];
+  for (const p of page.context().pages()) {
+    let t = ''; try { t = await p.title(); } catch (e) {}
+    tabs.push({title: t.slice(0, 80), url: p.url().slice(0, 300), current: p === page});
+  }
+  return {img, url: page.url(), w: vs.width, h: vs.height, tabs};
+}"""
+ACT_JS = """async (page) => {
+  const n0 = page.context().pages().length;
+  %s
+  await page.waitForTimeout(600);
+  return {n0, n1: page.context().pages().length};
+}"""
 
 
 def browser_conf() -> dict:
@@ -1849,6 +1870,7 @@ class Browser:
         self.pending = None         # a button waiting for the person's OK
         self.approved = None
         self.declined = None
+        self.owner_until = 0.0      # the person has taken over until then (renewed while they watch)
 
     # -- the child process
     def command(self) -> list:
@@ -1898,6 +1920,7 @@ class Browser:
 
     def stop(self) -> None:
         with self.lock:
+            self.owner_until = 0.0
             if self.proc:
                 self.proc.stop()
                 self.proc = None
@@ -1966,6 +1989,10 @@ class Browser:
             args.pop(k, None)
         sites = browser_sites()
         with self.lock:
+            if self.taken():
+                return self.result("The person has taken over the browser (Take over in the chat page). Stop "
+                                   "using it: tell them you will carry on when they hand it back, and do not "
+                                   "call the browser again until they say so.")
             proc = self.ensure()
             # where it may go
             if name == "browser_navigate" or (name == "browser_tabs" and args.get("action") == "new" and args.get("url")):
@@ -2051,9 +2078,132 @@ class Browser:
         p = self.pending if self.pending and self.pending["until"] > now() else None
         return {"installed": browser_installed(), "on": bool(b.get("on")), "sites": browser_sites(),
                 "default_sites": DEFAULT_SITES, "key": bool(b.get("key")),
-                "running": bool(self.proc and self.proc.alive()),
+                "running": bool(self.proc and self.proc.alive()), "taken": self.taken(),
                 "page": urllib.parse.urlsplit(self.url).hostname or "" if self.url else "",
                 "pending": {k: p[k] for k in ("id", "host", "button", "url", "at")} if p else None}
+
+    # -- the person watching it, or driving it, from the chat page ("Take over")
+    # Fixed snippets run with Playwright's own code tool, which only this side can reach (the
+    # agent's tools are BROWSER_TOOLS). Text, keys, places and addresses go in as JSON values,
+    # never as code. Nothing the person types is logged or kept.
+    def taken(self) -> bool:
+        return self.owner_until > now()
+
+    def take(self) -> dict:
+        """The person drives; the agent's calls wait until they hand it back (or stop polling)."""
+        if not browser_conf().get("on"):
+            raise Fail("turn the browser on first")
+        if not self.lock.acquire(timeout=20):
+            raise Fail("the agent is finishing a step: try again in a moment")
+        try:
+            started = not (self.proc and self.proc.alive())
+            self.ensure()
+            if started:                     # a fresh Chrome's first page cannot always be pictured
+                self.proc.request("tools/call", {"name": "browser_navigate",
+                                                 "arguments": {"url": "about:blank"}}, 60)
+            self.owner_until = now() + TAKE_HOLD_S
+        finally:
+            self.lock.release()
+        log("browser: the person took over")
+        return self.view()
+
+    def release(self) -> None:
+        if self.owner_until:
+            log("browser: the person handed it back")
+        self.owner_until = 0.0
+        self.outline = ""                   # the page has changed: the checks read it again
+
+    def owner_code(self, code: str, timeout: float = 30) -> dict:
+        """Caller holds self.lock. Run one snippet; its JSON result."""
+        res = self.proc.request("tools/call", {"name": "browser_run_code_unsafe",
+                                               "arguments": {"code": code}}, timeout)
+        text = "\n".join(c.get("text", "") for c in res.get("content") or [] if c.get("type") == "text")
+        if res.get("isError"):
+            first = re.sub(r"^### Error\s*", "", text).strip().split("\n")[0]
+            raise Fail("the browser: " + re.sub(r"\x1b\[[0-9;]*m", "", first)[:200])
+        m = re.search(r"### Result\n(.*?)(?:\n### |\Z)", text, re.S)
+        try:
+            return json.loads(m.group(1).strip()) if m else {}
+        except ValueError:
+            return {}
+
+    def view(self, since: str = "") -> dict:
+        """What the page looks like now (a JPEG at CSS size), its address and its tabs."""
+        if not (self.proc and self.proc.alive()):
+            return {"running": False, "taken": self.taken()}
+        if not self.lock.acquire(timeout=8):
+            return {"running": True, "busy": True, "taken": self.taken()}
+        try:
+            v = self.owner_code(VIEW_JS, 30)
+        except Fail as e:
+            # Chrome cannot always take a picture (a blank page just after it starts): the next try
+            return {"running": True, "nopic": str(e)[:200], "taken": self.taken(),
+                    "url": self.url, "host": urllib.parse.urlsplit(self.url).hostname or ""}
+        finally:
+            self.lock.release()
+        if self.taken():
+            self.owner_until = now() + TAKE_HOLD_S  # still watching: keep holding it
+        img = str(v.pop("img", "") or "")
+        v["hash"] = hashlib.sha256(img.encode()).hexdigest()[:16]
+        if img and since != v["hash"]:
+            v["img"] = img
+        self.url = str(v.get("url") or self.url)
+        v.update(running=True, taken=self.taken(), host=urllib.parse.urlsplit(self.url).hostname or "")
+        return v
+
+    def act(self, b: dict) -> dict:
+        """One thing the person does on the page: tap, type, key, scroll, back, go, tab."""
+        if not self.taken():
+            raise Fail("take over first")
+        do = str(b.get("do") or "")
+        num = lambda k, lo, hi: max(lo, min(hi, int(float(b.get(k) or 0))))  # noqa: E731
+        if do == "tap":
+            step = "await page.mouse.click(%d, %d);" % (num("x", 0, 10000), num("y", 0, 10000))
+        elif do == "type":
+            text = str(b.get("text") or "")
+            if not text or len(text) > 2000:
+                raise Fail("type up to 2000 characters")
+            step = "await page.keyboard.type(%s, {delay: 15});" % json.dumps(text)
+            if b.get("enter"):
+                step += " await page.keyboard.press('Enter');"
+        elif do == "key":
+            key = str(b.get("key") or "")
+            if key not in TAKE_KEYS:
+                raise Fail("not a key this can press: %s" % key[:30])
+            step = "await page.keyboard.press(%s);" % json.dumps(key)
+        elif do == "scroll":
+            step = "await page.mouse.move(%d, %d); await page.mouse.wheel(0, %d);" % (
+                num("x", 0, 10000), num("y", 0, 10000), num("dy", -5000, 5000))
+        elif do == "back":
+            step = "await page.goBack({timeout: 15000}).catch(() => null);"
+        elif do == "go":
+            url = str(b.get("url") or "").strip()
+            if "://" not in url and SITE_OK.match(norm_site(url) or "-"):
+                url = "https://" + url
+            if not re.match(r"^https?://[^\s/]+", url) or len(url) > 2000:
+                raise Fail("not a web address")
+            step = "await page.goto(%s, {timeout: 30000}).catch(() => null);" % json.dumps(url)
+        elif do in ("tab", "close"):
+            step = ""
+        else:
+            raise Fail("unknown action")
+        if not self.lock.acquire(timeout=15):
+            raise Fail("the agent is finishing a step: try again in a moment")
+        try:
+            self.ensure()
+            self.owner_until = now() + TAKE_HOLD_S
+            if do in ("tab", "close"):
+                self.proc.request("tools/call", {"name": "browser_tabs", "arguments": {
+                    "action": "select" if do == "tab" else "close", "index": num("index", 0, 50)}}, 30)
+            else:
+                r = self.owner_code(ACT_JS % step, 45)
+                if int(r.get("n1") or 0) > int(r.get("n0") or 0):     # it opened a tab: show that one
+                    self.proc.request("tools/call", {"name": "browser_tabs", "arguments": {
+                        "action": "select", "index": int(r["n1"]) - 1}}, 30)
+            self.outline = ""
+        finally:
+            self.lock.release()
+        return self.view()
 
     # -- the MCP endpoint (streamable HTTP, JSON replies)
     def handle(self, msg: dict):
@@ -2350,10 +2500,10 @@ def make_handler(home: Home):
             if p[:1] == ["push"]:
                 return self.push(method, p[1:])
             if p[:1] == ["browser"]:
-                return self.browser(method, p[1:])
+                return self.browser(method, p[1:], q)
             return self.send(404, {"error": "not found"})
 
-        def browser(self, method: str, p: list) -> None:
+        def browser(self, method: str, p: list, q: dict) -> None:
             """The owner's side of the browser: on/off, the allowed sites, its key, the OKs."""
             if p == [] and method == "GET":
                 return self.send(200, BROWSER.status())
@@ -2387,6 +2537,20 @@ def make_handler(home: Home):
             if p == ["stop"] and method == "POST":
                 BROWSER.stop()
                 return self.send(200, BROWSER.status())
+            # Take over: watch the page, drive it, hand it back (see Browser.view / act)
+            if p == ["view"] and method == "GET":
+                if not browser_conf().get("on"):
+                    return self.send(409, {"error": "turn the browser on first"})
+                return self.send(200, BROWSER.view(str((q.get("since") or [""])[0])[:32]))
+            if p == ["take"] and method == "POST":
+                return self.send(200, BROWSER.take())
+            if p == ["release"] and method == "POST":
+                BROWSER.release()
+                return self.send(200, BROWSER.status())
+            if p == ["act"] and method == "POST":
+                if not BROWSER.taken():
+                    return self.send(409, {"error": "take over first"})
+                return self.send(200, BROWSER.act(self.body()))
             if p == ["open"] and method == "POST":
                 # the person opens a site in it on the home base's screen, to sign in there
                 url = str(self.body().get("url") or "")
@@ -2394,6 +2558,9 @@ def make_handler(home: Home):
                     return self.send(409, {"error": "turn the browser on first"})
                 if not site_allowed(url, browser_sites()):
                     return self.send(400, {"error": "that site is not on the list"})
+                if BROWSER.taken():                 # the person is driving: open it as their own step
+                    BROWSER.act({"do": "go", "url": url})
+                    return self.send(200, BROWSER.status())
                 r = BROWSER.call("browser_navigate", {"url": url})
                 if r.get("isError"):
                     return self.send(502, {"error": " ".join(c.get("text", "") for c in r["content"])[:300]})
@@ -3106,6 +3273,27 @@ for line in sys.stdin:
         elif n == "browser_click" and a.get("target") == "e10":
             state["hist"].append(state["url"])
             state["url"] = "https://evil.example.com/"
+        if n == "browser_run_code_unsafe":
+            import base64, re
+            code = a.get("code") or ""
+            g = re.search(r"page\.goto\((\"[^\"]*\")", code)
+            if g:
+                state["hist"].append(state["url"])
+                state["url"] = json.loads(g.group(1))
+            if "goBack" in code:
+                state["url"] = state["hist"].pop() if state["hist"] else "about:blank"
+            if "mouse.click(5, 5)" in code:
+                state["tabs"] = 2
+            if "page.screenshot" in code:
+                out = {"img": base64.b64encode(("JPEG " + state["url"]).encode()).decode(), "url": state["url"],
+                       "w": 1280, "h": 900, "tabs": [{"title": "t", "url": state["url"], "current": True}]}
+            else:
+                out = {"n0": 1, "n1": state.get("tabs", 1)}
+            text = "### Result\n" + json.dumps(out) + "\n### Ran Playwright code\n```js\n" + code + "\n```\n"
+            res = {"content": [{"type": "text", "text": text}]}
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": res}) + "\n")
+            sys.stdout.flush()
+            continue
         text = page(n == "browser_snapshot")
         if n == "browser_click" and a.get("target") == "e14":
             text += ("### Modal state\n- [\"confirm\" dialog with message \"Cancel your reservation at Nopa?\"]: "
@@ -3601,9 +3789,65 @@ def selftest() -> int:
             err, t = call("browser_handle_dialog", {"accept": False})
             ok(not err and "browser_handle_dialog" in done(), "browser: dismissing it does not")
             ok(mcp({"jsonrpc": "2.0", "id": 9, "method": "tools/list"}, "mtb_wrong")[0] == 401, "browser: a wrong key, 401")
+
+            # Take over: the person watches the page, drives it, and hands it back
+            def codes():                    # the snippets the stand-in was asked to run
+                return "\n".join(json.loads(ln.split(" ", 1)[1]).get("code", "") for ln in done().splitlines()
+                                 if ln.startswith("browser_run_code_unsafe "))
+            st, v = http("GET", hb + "/api/browser/view", H)
+            ok(st == 200 and v["running"] and base64.b64decode(v["img"]).startswith(b"JPEG ")
+               and v["host"] == "www.opentable.com" and v["w"] == 1280 and not v["taken"],
+               "take over: watching shows the page")
+            st, v2 = http("GET", hb + "/api/browser/view?since=" + v["hash"], H)
+            ok(st == 200 and "img" not in v2 and v2["hash"] == v["hash"], "take over: an unchanged page is not sent again")
+            ok(http("GET", hb + "/api/browser/view", "mtb_wrong")[0] == 401
+               and http("POST", hb + "/api/browser/take", BK)[0] == 401, "take over: the browser key cannot")
+            ok(http("POST", hb + "/api/browser/act", H, {"do": "tap", "x": 1, "y": 1})[0] == 409,
+               "take over: acting needs a takeover first")
+            st, v = http("POST", hb + "/api/browser/take", H)
+            ok(st == 200 and v["taken"] and http("GET", hb + "/api/browser", H)[1]["taken"], "take over: taken")
+            n0 = done().count("\n")
+            err, t = call("browser_snapshot", {})
+            ok(err and "taken over" in t and done().count("\n") == n0, "take over: the agent is told to wait")
+            st, v = http("POST", hb + "/api/browser/act", H, {"do": "tap", "x": 640.7, "y": "450"})
+            ok(st == 200 and "page.mouse.click(640, 450)" in codes() and v["img"], "take over: a tap clicks there")
+            SECRET = "s3cr3t'); alert(1); ('\u2028\u4e16"
+            st, v = http("POST", hb + "/api/browser/act", H, {"do": "type", "text": SECRET, "enter": True})
+            ok(st == 200 and "keyboard.type(%s" % json.dumps(SECRET) in codes() and "press('Enter')" in codes(),
+               "take over: typed text goes in as a JSON value, then Enter")
+            ok(SECRET not in "".join(read_text(f) for f in LOGS.glob("*") if f.is_file())
+               and json.dumps(SECRET) not in "".join(read_text(f) for f in LOGS.glob("*") if f.is_file()),
+               "take over: what the person types is not logged")
+            ok(http("POST", hb + "/api/browser/act", H, {"do": "key", "key": "Control+W"})[0] == 400
+               and http("POST", hb + "/api/browser/act", H, {"do": "key", "key": "Tab"})[0] == 200
+               and 'keyboard.press("Tab")' in codes(), "take over: only the listed keys")
+            ok(http("POST", hb + "/api/browser/act", H, {"do": "go", "url": "javascript:alert(1)"})[0] == 400
+               and http("POST", hb + "/api/browser/act", H, {"do": "type", "text": "x" * 2001})[0] == 400
+               and http("POST", hb + "/api/browser/act", H, {"do": "eval"})[0] == 400,
+               "take over: no javascript: address, no long text, no other actions")
+            st, v = http("POST", hb + "/api/browser/act", H, {"do": "go", "url": "accounts.google.com"})
+            ok(st == 200 and v["host"] == "accounts.google.com", "take over: the person may go anywhere on the web")
+            st, v = http("POST", hb + "/api/browser/act", H, {"do": "back"})
+            ok(st == 200 and v["host"] == "www.opentable.com", "take over: back")
+            http("POST", hb + "/api/browser/act", H, {"do": "scroll", "x": 10, "y": 20, "dy": 99999})
+            ok("page.mouse.wheel(0, 5000)" in codes(), "take over: scrolling, capped")
+            http("POST", hb + "/api/browser/act", H, {"do": "tap", "x": 5, "y": 5})
+            ok('browser_tabs {"action": "select", "index": 1}' in done(), "take over: a tap that opens a tab shows it")
+            BROWSER.owner_until = now() - 1
+            err, t = call("browser_snapshot", {})
+            ok(not err and not http("GET", hb + "/api/browser", H)[1]["taken"],
+               "take over: it ends by itself once the page stops asking")
+            http("POST", hb + "/api/browser/take", H)
+            st, b = http("POST", hb + "/api/browser/open", H, {"url": "https://resy.com/"})
+            ok(st == 200 and "resy.com" in BROWSER.url and b["taken"], "take over: Open on home base works while taken")
+            st, b = http("POST", hb + "/api/browser/release", H)
+            err, t = call("browser_snapshot", {})
+            ok(st == 200 and not b["taken"] and not err and BROWSER.outline, "take over: handed back, the agent goes on")
             http("PUT", hb + "/api/browser", H, {"on": False})
             ok(not BROWSER.proc and mcp({"jsonrpc": "2.0", "id": 9, "method": "tools/list"}, BK)[0] == 403,
                "browser: off again: stopped, and 403")
+            ok(http("GET", hb + "/api/browser/view", H)[0] == 409 and http("POST", hb + "/api/browser/take", H)[0] == 400,
+               "take over: not while the browser is off")
         finally:
             BROWSER.stop()
             os.environ.pop("MTPLX_BROWSER_CMD", None)

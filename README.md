@@ -127,7 +127,8 @@ chats and schedules for all your devices, and can notify your phone when a sched
 It has a separate installer, `mtplx-homebase-install.sh` (Mac) or `mtplx-homebase-install.ps1`
 (Windows), that you run on that one computer only. None of this is stored on the shared host.
 A home base on a Mac can also give the agent a web browser for bookings, which asks you before
-anything that books or pays. How to:
+anything that books or pays; you can watch it or take over from the chat page, even on a phone.
+How to:
 [MEMORY_AND_SCHEDULES.md](MEMORY_AND_SCHEDULES.md).
 
 ## Prerequisites

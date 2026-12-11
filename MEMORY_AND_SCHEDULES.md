@@ -271,10 +271,30 @@ it with `--no-browser`). It stays off until you turn it on.
 1. Chat page → Settings → **Home base** → **Browser** → tick "Let the agent use the browser on my
    home base". This also adds it to Tools, as "Home browser".
 2. Sign in to the sites you use, once: pick one under "Sign in to a site" and press **Open on home
-   base**. Chrome opens on the home base's own screen; sign in there, in person or with Screen
-   Sharing. The browser stays signed in.
+   base**, then **Take over** (below) and sign in from the chat page, even on your phone. You can
+   also sign in on the home base's own screen. The browser stays signed in.
 3. In a chat with Tools on, ask: "Find a table for 2 this Friday around 7 near Hayes Valley on
    OpenTable, and book the best one."
+
+### Watch it, or take over
+
+The **Browser** button next to Tools (or **See the page** on the approval bar, or **Watch or take
+over** in Settings) shows the browser's page in the chat page, about once a second. Watching
+changes nothing: the agent keeps working.
+
+Press **Take over** to use the page yourself: tap the picture to click there, type in the box under
+it (tap the field on the page first; **Hide what I type** masks it for passwords, **Press Enter
+after** sends a form), and use ‹, the address box, ▲ ▼ and the Tab ⌫ ⏎ keys. **Zoom** makes a
+desktop page easier to read on a phone. A link that opens a new tab switches to it, and the tabs
+show above the address. While you have control, the agent is told to wait, so you don't have to
+press Stop. **Hand back to the agent** (or closing the panel) gives it back and leaves "carry on"
+ready in the message box; send it and the agent looks at the page as you left it. The takeover
+also ends by itself about 90 seconds after the panel stops asking (your phone locked). If you leave
+the page on a site that isn't on the list, the agent's next step is pulled back from it.
+
+What you type goes from the chat page straight to your home base and into the page, never through
+the shared host, and the home base keeps no copy of it. The picture is a still image updated about
+once a second, so it suits forms, sign-ins and picking a time, not video or dragging.
 
 What it will and won't do:
 
@@ -333,11 +353,11 @@ see "A Windows PC as your home base" above.
   carry a copy of it, so people who just use the host never get it. The `.ps1` keeps its
   UTF-8 BOM (Windows PowerShell 5.1 reads a file without one in the old code page).
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 165 offline checks: a fake host, a fake push
+- `python3 mtplx-assist.py selftest` runs 184 offline checks: a fake host, a fake push
   service, a temporary `~/.mtplx`, the real home base server on a spare port, a stand-in
   for Playwright MCP behind the real browser guard, and the Windows-only rules that are plain
   functions. Without the `cryptography` package (set `MTPLX_PYLIB` to a folder that has it),
-  it skips the notification checks and runs 147.
+  it skips the notification checks and runs 166.
 - The browser (search "the browser (home base)" in `mtplx-assist.py`): Playwright MCP
   (`PLAYWRIGHT_MCP`, pinned) runs as a child over stdio with `--no-webmcp` (pages cannot add
   tools), a profile in `~/.mtplx/browser/profile` and its outlines in `browser/out`. The home
@@ -352,6 +372,15 @@ see "A Windows PC as your home base" above.
   first, one click per OK, within 10 minutes. Replies lose Playwright's code echo and links to
   files the agent cannot open. A clean stop (SIGTERM from launchd) closes Chrome; a stale child
   from an earlier run is stopped by `browser/child.pid`.
+- Take over (owner only, `/api/browser/view|take|release|act`): `Browser.view` / `act` run fixed
+  snippets (`VIEW_JS`, `ACT_JS`) with Playwright's `browser_run_code_unsafe`, which the agent can
+  never call (it is not in `BROWSER_TOOLS`). Typed text, keys (`TAKE_KEYS` only), places and
+  addresses go in as JSON values. A picture is a JPEG at the page's CSS size, sent only when its
+  hash changed. While `owner_until` is ahead (`TAKE_HOLD_S`, 90 s, renewed by each view or act),
+  `Browser.call` answers the agent "the person has taken over". A tap that opens a tab selects it
+  (`browser_tabs`), since Playwright keeps the old tab current. A fresh Chrome's first blank page
+  cannot always be pictured, so `take` opens `about:blank` first and `view` answers `nopic`
+  rather than failing. Nothing typed is logged.
 - The host lets a key's connection reach a tailnet address only if it is that key's own home
   base: `home_base_proof` in `mtplx-host/mtplx_connect.py` asks `/api/info` with the key's home
   base code, and only names that passed are allowed (tailnet addresses only, never loopback or
