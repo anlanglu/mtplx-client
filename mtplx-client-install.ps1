@@ -3123,32 +3123,10 @@ try {
         }
     } else {
         Err "Python config generation failed: $pyResult"
-        Err "Falling back to fresh config..."
-        # Fallback: write a minimal config
-        $fallback = @"
-{
-  "providers": {
-    "mtplx-qwen4": {
-      "name": "MTPLX (Qwen4 35B-A3B)",
-      "package": "@opencode/ai/providers/openai-compatible",
-      "settings": {
-        "baseURL": "$Base/mtplx-qwen4/v1",
-        "apiKey": "$Key"
-      },
-      "models": {
-        "mtplx-qwen4-35b-a3b": {
-          "name": "Qwen4 35B-A3B",
-          "limit": {"context": 458752, "output": 16384}
-        }
-      }
-    }
-  },
-  "compaction": {"auto": true, "buffer": "25%"},
-  "plugins": ["$PLUGIN_DIR"]
-}
-"@
-        $fallback | Set-Content $OC_CONFIG_FILE -Encoding ASCII
-        Ok "Wrote fallback config"
+        # Never write a stand-in config: it dropped every other provider and was not valid JSON
+        # (audit 2026-12-11, I1). The config is written last, so it is as it was.
+        Err "Your OpenCode config was not changed. Fix the problem above (is the host reachable?) and run the installer again."
+        exit 1
     }
 } finally {
     Remove-Item $pythonScriptFile -ErrorAction SilentlyContinue
